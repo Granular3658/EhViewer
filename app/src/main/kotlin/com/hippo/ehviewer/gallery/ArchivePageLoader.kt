@@ -66,7 +66,7 @@ suspend inline fun <T> useArchivePageLoader(
         val size = if (location != null) {
             val handle = SmbRepository.open(location)
             install(
-                { openArchiveSmb(handle.value, handle.size, sortEntries) },
+                { openArchiveSmb(handle.value, handle.size, sortEntries, false) },
                 { _, _ ->
                     closeArchive()
                     SmbRepository.close(handle.value)

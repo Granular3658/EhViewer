@@ -94,6 +94,14 @@ static uint64_t archiveSmbHandle = 0;
  * disagree about the map, so the mode is chosen when the archive is opened and
  * every walk below follows it. */
 static bool archiveAllEntries = false;
+/* Whether this open reads the file once and never comes back.
+ *
+ * True for a conversion, which rewrites a whole archive: every byte is read
+ * exactly once, so a cached window would be evicted by the next one and would
+ * only push out a page a reader was going to hit. It also runs far faster than
+ * anyone turns pages, so it would win that contest every time. Reads for a
+ * one-pass source go straight to the share. */
+static bool archiveStreamSource = false;
 static entry *entries = NULL;
 static size_t entryCount = 0;
 static size_t entries_capacity = 0;
@@ -120,7 +128,7 @@ typedef struct {
 } smb_reader;
 
 /* Implemented in Rust; see app/src/main/rust/src/ffi/archive.rs. */
-extern ssize_t smb_archive_read(uint64_t handle, uint64_t offset, uint8_t *buf, size_t len);
+extern ssize_t smb_archive_read(uint64_t handle, uint64_t offset, uint8_t *buf, size_t len, bool stream);
 
 static la_int64_t smb_seek_cb(struct archive *a, void *client_data, la_int64_t offset, int whence) {
     EH_UNUSED(a);
@@ -159,7 +167,7 @@ static la_ssize_t smb_read_cb(struct archive *a, void *client_data, const void *
     size_t want = SMB_WINDOW_SIZE;
     if ((int64_t) want > reader->size - reader->pos)
         want = (size_t) (reader->size - reader->pos);
-    ssize_t got = smb_archive_read(reader->handle, (uint64_t) reader->pos, reader->window, want);
+    ssize_t got = smb_archive_read(reader->handle, (uint64_t) reader->pos, reader->window, want, archiveStreamSource);
     if (got < 0)
         return -1;
     /* A short result is not end-of-file. Only reaching the declared size is, and
@@ -278,7 +286,7 @@ static bool archive_read_at(void *ctx, uint64_t offset, void *buf, size_t len) {
     if (offset > archiveSize || len > archiveSize - offset)
         return false;
     if (archiveIsSmb)
-        return smb_archive_read(archiveSmbHandle, offset, buf, len) == (ssize_t) len;
+        return smb_archive_read(archiveSmbHandle, offset, buf, len, archiveStreamSource) == (ssize_t) len;
     memcpy(buf, (const char *) archiveAddr + offset, len);
     return true;
 }
@@ -623,6 +631,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchive(JNIEnv *env, jclass thiz, jint
     archiveSize = size;
     archiveIsSmb = false;
     archiveSmbHandle = 0;
+    archiveStreamSource = false;
     return archive_open_common(sort_entries, false);
 }
 
@@ -630,9 +639,12 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchive(JNIEnv *env, jclass thiz, jint
  * Open an archive that lives on a share, through an SMB handle rather than a
  * descriptor: a descriptor for a remote file is a pipe, and a pipe can neither
  * be mapped nor seeked, both of which reading an archive needs.
+ *
+ * `stream` is for a caller that reads the file once -- a conversion -- and keeps
+ * none of it: see `archiveStreamSource`.
  */
 JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmb(JNIEnv *env, jclass thiz, jlong handle, jlong size, jboolean sort_entries) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmb(JNIEnv *env, jclass thiz, jlong handle, jlong size, jboolean sort_entries, jboolean stream) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
     if (handle <= 0 || size <= 0) {
@@ -643,6 +655,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmb(JNIEnv *env, jclass thiz, j
     archiveSize = (size_t) size;
     archiveIsSmb = true;
     archiveSmbHandle = (uint64_t) handle;
+    archiveStreamSource = stream;
     return archive_open_common(sort_entries, false);
 }
 
@@ -667,11 +680,12 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveAll(JNIEnv *env, jclass thiz, j
     archiveSize = size;
     archiveIsSmb = false;
     archiveSmbHandle = 0;
+    archiveStreamSource = false;
     return archive_open_common(false, true);
 }
 
 JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmbAll(JNIEnv *env, jclass thiz, jlong handle, jlong size) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmbAll(JNIEnv *env, jclass thiz, jlong handle, jlong size, jboolean stream) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
     if (handle <= 0 || size <= 0) {
@@ -682,6 +696,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmbAll(JNIEnv *env, jclass thiz
     archiveSize = (size_t) size;
     archiveIsSmb = true;
     archiveSmbHandle = (uint64_t) handle;
+    archiveStreamSource = stream;
     return archive_open_common(false, true);
 }
 
@@ -847,6 +862,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_closeArchive(JNIEnv *env, jclass thiz) {
         decode_buffer[i] = NULL;
     }
     max_file_size = 0;
+    archiveStreamSource = false;
     if (entries) {
         for (int i = 0; i < entryCount; ++i) {
             free((void *) entries[i].filename);

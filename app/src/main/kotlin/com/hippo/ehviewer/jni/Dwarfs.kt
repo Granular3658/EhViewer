@@ -21,12 +21,16 @@ external fun dwarfsOpen(fd: Int, cacheMb: Int): Long
  *
  * A descriptor for a remote file is a pipe, and a pipe cannot serve positional
  * reads, which is all an image is read with.
+ *
+ * [stream] says the caller reads the image once and never comes back -- a
+ * conversion. Those reads go straight to the share rather than into the window
+ * cache; the image's own block cache is per handle and is unaffected.
  */
-external fun dwarfsOpenSmb(handle: Long, size: Long, cacheMb: Int): Long
+external fun dwarfsOpenSmb(handle: Long, size: Long, cacheMb: Int, stream: Boolean): Long
 
 /** The image as a container: every regular file, in the image's own order. */
 external fun dwarfsOpenAll(fd: Int, cacheMb: Int): Long
-external fun dwarfsOpenSmbAll(handle: Long, size: Long, cacheMb: Int): Long
+external fun dwarfsOpenSmbAll(handle: Long, size: Long, cacheMb: Int, stream: Boolean): Long
 external fun dwarfsPageCount(handle: Long): Int
 external fun dwarfsPageName(handle: Long, page: Int): String
 

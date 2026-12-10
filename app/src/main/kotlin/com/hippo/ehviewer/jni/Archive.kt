@@ -4,7 +4,17 @@ import java.nio.ByteBuffer
 
 external fun releaseByteBuffer(buffer: ByteBuffer)
 external fun openArchive(fd: Int, size: Long, sortEntries: Boolean): Int
-external fun openArchiveSmb(handle: Long, size: Long, sortEntries: Boolean): Int
+
+/**
+ * Opens an archive on a share.
+ *
+ * [stream] says the caller reads the file once and never comes back -- a
+ * conversion, which rewrites the whole archive. Those reads go straight to the
+ * share instead of into the window cache: every byte is read exactly once, so a
+ * cached window would be evicted by the next one and would only push out a page
+ * a reader was going to hit.
+ */
+external fun openArchiveSmb(handle: Long, size: Long, sortEntries: Boolean, stream: Boolean): Int
 
 /**
  * Opens the same archive as a container: every regular file, in the archive's own
@@ -12,7 +22,7 @@ external fun openArchiveSmb(handle: Long, size: Long, sortEntries: Boolean): Int
  * not worth keeping, nor reorder what it keeps.
  */
 external fun openArchiveAll(fd: Int, size: Long): Int
-external fun openArchiveSmbAll(handle: Long, size: Long): Int
+external fun openArchiveSmbAll(handle: Long, size: Long, stream: Boolean): Int
 external fun extractToByteBuffer(index: Int): ByteBuffer?
 external fun extractToFd(index: Int, fd: Int): Boolean
 external fun getExtension(index: Int): String

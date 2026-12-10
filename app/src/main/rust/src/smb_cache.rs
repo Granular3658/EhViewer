@@ -313,6 +313,32 @@ fn window(key: &Key, handle: u64, index: u64) -> Result<Arc<[u8]>> {
     Ok(fetched)
 }
 
+/// Read `len` bytes at `offset` without keeping any of them.
+///
+/// For a one-pass reader. A conversion rewrites a whole archive, so it reads
+/// every byte exactly once: a window cached for it is a window nothing will ask
+/// for again -- it spends the budget and evicts a page a reader would have hit,
+/// and a conversion runs far faster than anyone turns pages, so it would win
+/// that contest every time.
+///
+/// Fetching a window-sized request at a time keeps the round-trip count the
+/// cached path had (one per [`WINDOW`]) and inserts nothing.
+pub fn read_through(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+    let end = offset.saturating_add(len);
+    let mut out = Vec::with_capacity(len as usize);
+    let mut pos = offset;
+    while pos < end {
+        let want = (end - pos).min(WINDOW);
+        let chunk = smb::read(handle, pos, want)?;
+        if chunk.is_empty() {
+            break; // end of file
+        }
+        pos += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Forget a closed handle's resolved size. Its windows stay: they are keyed by
 /// file, so reopening the same archive still hits them.
 pub fn forget_handle(handle: u64) {

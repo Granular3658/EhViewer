@@ -677,13 +677,17 @@ private suspend fun openReader(source: Path, size: Long, all: Boolean = true): S
     }
     val location = SmbLocation.parse(source.toString()) ?: error("Not a share: $source")
     val handle = SmbRepository.open(location)
+    // A conversion reads every byte of the source exactly once and never comes
+    // back to it, so none of it is worth caching: a window kept here would be
+    // evicted by the next one, and only push out a page someone reading a
+    // gallery was going to hit. `stream = true` reads through instead.
     try {
         if (isDwarfsName(source.name)) {
             val cache = Settings.dwarfsCacheSize.value
-            val image = if (all) dwarfsOpenSmbAll(handle.value, handle.size, cache) else dwarfsOpenSmb(handle.value, handle.size, cache)
+            val image = if (all) dwarfsOpenSmbAll(handle.value, handle.size, cache, true) else dwarfsOpenSmb(handle.value, handle.size, cache, true)
             return DwarfsReader(handle.value, image, dwarfsPageCount(image))
         }
-        val count = if (all) openArchiveSmbAll(handle.value, handle.size) else openArchiveSmb(handle.value, handle.size, true)
+        val count = if (all) openArchiveSmbAll(handle.value, handle.size, true) else openArchiveSmb(handle.value, handle.size, true, true)
         // A password the app already knows is worth trying: the reader does the
         // same, and a conversion is a read of the same archive.
         if (count > 0 && needPassword() && Settings.archivePasswds.none(::providePassword)) {

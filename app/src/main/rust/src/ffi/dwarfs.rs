@@ -75,9 +75,16 @@ impl Size for FdSource {
 /// reads at all, so an image on a share is read through the SMB layer instead.
 /// Its windows live in the same cache, under the same cap and the same eviction,
 /// as the whole-file regions a gallery of images uses.
+///
+/// `stream` marks a caller that reads the image once and never comes back -- a
+/// conversion. Those reads go straight to the share: a window kept for them
+/// would be evicted by the next one and would only push out a page a reader was
+/// going to hit. The image's own block cache is unaffected; it is per handle, so
+/// it cannot pollute anyone else's.
 struct SmbSource {
     handle: u64,
     size: u64,
+    stream: bool,
 }
 
 impl ReadAt for SmbSource {
@@ -87,7 +94,8 @@ impl ReadAt for SmbSource {
             return Ok(0);
         }
         let len = (buf.len() as u64).min(self.size - pos);
-        let data = crate::smb_cache::read_window(self.handle, pos, len).map_err(|err| io::Error::other(format!("{err:#}")))?;
+        let data = if self.stream { crate::smb_cache::read_through(self.handle, pos, len) } else { crate::smb_cache::read_window(self.handle, pos, len) }
+            .map_err(|err| io::Error::other(format!("{err:#}")))?;
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok(n)
@@ -262,11 +270,11 @@ pub fn dwarfsOpen(mut env: JNIEnv, _: JClass, fd: jint, cache_mb: jint) -> jlong
 /// The size comes from the caller because the handle cannot be stat'ed cheaply
 /// and it already had to be read to open the file.
 #[jni_fn("com.hippo.ehviewer.jni.DwarfsKt")]
-pub fn dwarfsOpenSmb(mut env: JNIEnv, _: JClass, handle: jlong, size: jlong, cache_mb: jint) -> jlong {
+pub fn dwarfsOpenSmb(mut env: JNIEnv, _: JClass, handle: jlong, size: jlong, cache_mb: jint, stream: jboolean) -> jlong {
     jni_throwing(&mut env, |_| {
         let size = size as u64;
         ensure!(size > 0, "the image is empty");
-        open(Source::Smb(SmbSource { handle: handle as u64, size }), cache_mb, false)
+        open(Source::Smb(SmbSource { handle: handle as u64, size, stream: stream != 0 }), cache_mb, false)
     })
 }
 
@@ -288,11 +296,11 @@ pub fn dwarfsOpenAll(mut env: JNIEnv, _: JClass, fd: jint, cache_mb: jint) -> jl
 }
 
 #[jni_fn("com.hippo.ehviewer.jni.DwarfsKt")]
-pub fn dwarfsOpenSmbAll(mut env: JNIEnv, _: JClass, handle: jlong, size: jlong, cache_mb: jint) -> jlong {
+pub fn dwarfsOpenSmbAll(mut env: JNIEnv, _: JClass, handle: jlong, size: jlong, cache_mb: jint, stream: jboolean) -> jlong {
     jni_throwing(&mut env, |_| {
         let size = size as u64;
         ensure!(size > 0, "the image is empty");
-        open(Source::Smb(SmbSource { handle: handle as u64, size }), cache_mb, true)
+        open(Source::Smb(SmbSource { handle: handle as u64, size, stream: stream != 0 }), cache_mb, true)
     })
 }
 

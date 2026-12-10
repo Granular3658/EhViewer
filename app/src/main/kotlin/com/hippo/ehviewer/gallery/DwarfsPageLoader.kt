@@ -81,7 +81,7 @@ suspend inline fun <T> useDwarfsPageLoader(
         val handle = if (location != null) {
             val smb = SmbRepository.open(location)
             install(
-                { dwarfsOpenSmb(smb.value, smb.size, Settings.dwarfsCacheSize.value) },
+                { dwarfsOpenSmb(smb.value, smb.size, Settings.dwarfsCacheSize.value, false) },
                 { h, _ ->
                     dwarfsClose(h)
                     SmbRepository.close(smb.value)
