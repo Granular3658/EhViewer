@@ -33,13 +33,14 @@ class AnimatedWebPDecoder(
             // Cheap pre-check on the fd-backed source. It works on most devices
             // and lets us skip the extra mmap for genuinely static images. It
             // used to fail intermittently on the Android 11 test device (~20%
-            // false negatives) because the cached descriptor was handed out with
-            // dup(2), which shares the file position, while Android before 15
-            // reads AssetFileDescriptor.AutoCloseInputStream with read(2) — so
-            // re-decoding a file read from wherever the previous decode stopped.
-            // Fixed by reopening the region instead of dup'ing it (see
-            // smb_cache::open_for_consumer); the mmap fallback below is kept as a
-            // safety net.
+            // false negatives) because the descriptor was handed out with dup(2),
+            // which shares the file position, while Android before 15 reads
+            // AssetFileDescriptor.AutoCloseInputStream with read(2) -- so a
+            // re-decode started from wherever the previous one stopped. Nothing
+            // hands out descriptors now: a share's pages arrive as bytes (see
+            // `EhPageLoader.openSource`), so the position is not shared and this
+            // pre-check has nothing to be wrong about. The mmap fallback below is
+            // kept as a safety net for a source that does carry a length.
             if (DecodeUtils.isAnimatedWebP(src)) {
                 val mapped = result.source.toByteBufferOrNull() ?: return null
                 val (buffer, release) = mapped
@@ -75,7 +76,15 @@ private fun ImageSource.toByteBufferOrNull(): Pair<ByteBuffer, (() -> Unit)?>? {
         // SMB reader no longer takes this path -- it hands over the bytes as a
         // `ByteBufferMetadata` (see `EhPageLoader.openSource`) -- but any other
         // content provider still can.
-        is ContentMetadata -> metadata.assetFileDescriptor.createInputStream().mapReadOnly() to null
+        //
+        // A pipe declares no length, and a zero-length mapping throws. The SMB
+        // provider serves every file as a pipe now, so the length has to be
+        // checked before mapping: without it, every uncached SMB thumbnail and
+        // page fails outright instead of falling back to another decoder.
+        is ContentMetadata -> {
+            val afd = metadata.assetFileDescriptor
+            if (afd.length <= 0) null else afd.createInputStream().mapReadOnly() to null
+        }
         is ByteBufferMetadata -> {
             metadata.byteBuffer to null
         }
