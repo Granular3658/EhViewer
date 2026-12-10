@@ -345,6 +345,50 @@ pub fn clear() {
     *total = by_id.values().map(|entry| entry.size).sum();
 }
 
+/// Drop what the cache holds for one path on a share, and nothing else.
+///
+/// This is the close-time release. A gallery read exactly the files it showed,
+/// so closing it should give back those bytes and no others: the whole-budget
+/// [`clear`] is only right when the process is done with the share entirely.
+/// While a conversion or a second gallery may be reading a different file, it
+/// would throw that reader's cache away too.
+///
+/// A path that names a directory takes everything under it with it, which is
+/// what a gallery of loose images needs: those pages are one file each, and the
+/// caller knows the folder, not the set of names it happened to reach.
+///
+/// Credentials are deliberately not part of the match. The same path is the
+/// same file whichever account opened it, and dropping a cached page is always
+/// safe -- the worst case is one refetch.
+pub fn forget_path(host: &str, port: u16, share: &str, sub: &str) {
+    let mut guard = cache().lock().unwrap();
+    let prefix = format!("{sub}/");
+    let matches = |key: &Key| key.0 == host && key.1 == port && key.2 == share && (key.3 == sub || key.3.starts_with(&prefix));
+
+    let windows: Vec<u64> = guard.window_by_id.iter().filter(|(_, window)| matches(&window.key)).map(|(&id, _)| id).collect();
+    for id in &windows {
+        if let Some(window) = guard.window_by_id.remove(id) {
+            guard.windows.remove(&(window.key.clone(), window.index));
+            guard.total = guard.total.saturating_sub(window.bytes.len() as u64);
+        }
+    }
+
+    // A pinned region is still being decoded from. It goes when its consumer
+    // releases it, the same rule `clear` follows.
+    let regions: Vec<u64> = guard.by_id.iter().filter(|(_, entry)| matches(&entry.key) && entry.pins == 0).map(|(&id, _)| id).collect();
+    for id in &regions {
+        if let Some(entry) = guard.by_id.remove(id) {
+            guard.by_key.remove(&entry.key);
+            guard.total = guard.total.saturating_sub(entry.size);
+        }
+    }
+
+    if !windows.is_empty() || !regions.is_empty() {
+        let dropped: Vec<u64> = windows.into_iter().chain(regions).collect();
+        guard.lru.retain(|id| !dropped.contains(id));
+    }
+}
+
 /// Fetch a remote file into an in-memory region and return a pointer to its
 /// bytes plus a cache key. The caller reads `size` bytes from `ptr`; the region
 /// lives on in the cache until `release` is called with the key.

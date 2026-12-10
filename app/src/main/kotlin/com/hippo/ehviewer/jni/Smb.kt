@@ -186,3 +186,13 @@ external fun smbDirectBuffer(ptr: Long, size: Long): java.nio.ByteBuffer?
 /** Configure the SMB in-memory cache cap, in MiB. */
 external fun smbSetCacheLimitMb(mb: Int)
 external fun smbClearCache()
+
+/**
+ * Drop what the cache holds for one path on a share, and nothing else: the file
+ * itself, or everything under it when the path names a folder.
+ *
+ * What closing a gallery releases. The whole-budget [smbClearCache] is only
+ * right when the process is done with the share; while a conversion may still
+ * be reading another file, it would take that reader's windows with it.
+ */
+external fun smbForgetPath(host: String, port: Int, share: String, sub: String)

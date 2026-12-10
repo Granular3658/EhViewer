@@ -103,6 +103,8 @@ suspend inline fun <T> useArchivePageLoader(
 
                 override fun getImageExtension(index: Int) = getExtension(index)
 
+                override val cachedSources = listOfNotNull(location)
+
                 override fun save(index: Int, file: Path) = runCatching {
                     file.openFileDescriptor("w").use {
                         extractToFd(index, it.fd)

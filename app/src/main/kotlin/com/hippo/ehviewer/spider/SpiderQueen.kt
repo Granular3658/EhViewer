@@ -35,6 +35,7 @@ import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.smb.SmbLocation
 import com.hippo.ehviewer.smb.SmbRepository
 import com.hippo.ehviewer.util.displayString
 import kotlin.concurrent.atomics.AtomicInt
@@ -539,9 +540,11 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
                     stop()
                     sQueenMap.remove(galleryInfo.gid)
                     // Nothing is using the share any more, so let go of what was
-                    // cached from it -- the same thing the bitmap cache does.
+                    // cached from it -- the same thing the bitmap cache does. The
+                    // gallery's own folder, not the whole budget: a conversion may
+                    // still be reading another file on the same share.
                     if (Settings.smbCacheClearOnExit.value) {
-                        runCatching { SmbRepository.clearCache() }.onFailure { logcat(it) }
+                        runCatching { spiderDen.downloadDir?.let(SmbLocation::parse)?.let(SmbRepository::forget) }.onFailure { logcat(it) }
                     }
                 } else {
                     launch { updateMode() }

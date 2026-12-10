@@ -18,6 +18,7 @@ package com.hippo.ehviewer.gallery
 import arrow.autoCloseScope
 import com.hippo.ehviewer.image.ImageSource
 import com.hippo.ehviewer.image.PathSource
+import com.hippo.ehviewer.smb.SmbLocation
 import kotlinx.coroutines.coroutineScope
 import moe.tarsin.kt.install
 import okio.Path
@@ -65,6 +66,13 @@ suspend inline fun <T> useImagesPageLoader(
                 override val title by lazy { name }
 
                 override val positionKey = directory
+
+                // One entry, the folder: the pages of a loose gallery are one
+                // file each, and this is the only thing the loader knows that
+                // covers all of them.
+                override val cachedSources by lazy {
+                    listOfNotNull(paths.first().parent?.let(SmbLocation::parseAny))
+                }
 
                 override fun getImageExtension(index: Int) = paths[index].name.substringAfterLast('.', "")
 

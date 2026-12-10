@@ -346,6 +346,29 @@ pub fn smbClearCache(mut env: JNIEnv, _: JClass) {
     }
 }
 
+/// Drop what the cache holds for one path on a share, and nothing else: the
+/// file itself, or everything under it when the path names a folder.
+///
+/// What closing a gallery releases. Dropping the whole budget instead would
+/// take a conversion's read-through windows with it -- the pair is possible,
+/// since a conversion keeps running after the list is left.
+#[jni_fn("com.hippo.ehviewer.jni.SmbKt")]
+pub fn smbForgetPath(mut env: JNIEnv, _: JClass, host: JString, port: jint, share: JString, sub: JString) {
+    jni_throwing(&mut env, |env| {
+        #[cfg(feature = "android-26")]
+        {
+            let host: String = env.get_string(&host)?.into();
+            let share: String = env.get_string(&share)?.into();
+            let sub: String = env.get_string(&sub)?.into();
+            let port = if port > 0 { port as u16 } else { DEFAULT_PORT };
+            crate::smb_cache::forget_path(&host, port, &share, &sub);
+        }
+        #[cfg(not(feature = "android-26"))]
+        let _ = (env, host, port, share, sub);
+        Ok(())
+    })
+}
+
 /// Wrap a cache region in a direct `ByteBuffer`, with no copy.
 ///
 /// The region is a private allocation, so its address stays put for as long as

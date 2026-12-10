@@ -6,6 +6,7 @@ import com.hippo.ehviewer.jni.smbClose
 import com.hippo.ehviewer.jni.smbCreate
 import com.hippo.ehviewer.jni.smbDelete
 import com.hippo.ehviewer.jni.smbDirectBuffer
+import com.hippo.ehviewer.jni.smbForgetPath
 import com.hippo.ehviewer.jni.smbInvalidate
 import com.hippo.ehviewer.jni.smbList
 import com.hippo.ehviewer.jni.smbMkdir
@@ -306,6 +307,16 @@ object SmbRepository {
 
     /** Drop everything the SMB cache is holding. */
     fun clearCache() = smbClearCache()
+
+    /**
+     * Drop what the cache holds for [location], and nothing else: that file, or
+     * everything under it when it names a folder.
+     *
+     * What a closing gallery releases. Not [clearCache]: a conversion keeps
+     * running after the list is left, and its read-through windows are another
+     * file's.
+     */
+    fun forget(location: SmbLocation) = smbForgetPath(location.host, location.port, location.share, location.subPath)
 
     fun read(handle: Long, buffer: ByteBuffer, fileOffset: Long, bufferOffset: Int, length: Int): Int = smbRead(handle, buffer, fileOffset, bufferOffset, length)
 

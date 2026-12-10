@@ -6,11 +6,14 @@ import arrow.fx.coroutines.ExitCase
 import arrow.fx.coroutines.bracketCase
 import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.util.isAtLeastO
+import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.withNonCancellableContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.image.Image
 import com.hippo.ehviewer.image.ImageSource
+import com.hippo.ehviewer.smb.SmbLocation
+import com.hippo.ehviewer.smb.SmbRepository
 import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.util.OSUtils
 import com.hippo.ehviewer.util.detectAds
@@ -129,6 +132,14 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
 
     override fun close() {
         lock.write { cache.evictAll() }
+        // Release what this gallery read, and only that. The whole budget is not
+        // ours to drop: a conversion keeps running after the list is left, and it
+        // reads its source through the same cache, so clearing everything would
+        // take another reader's windows with it. The scope of a release is the
+        // scope of what was read.
+        if (Settings.smbCacheClearOnExit.value) {
+            runCatching { cachedSources.forEach(SmbRepository::forget) }.onFailure { logcat(it) }
+        }
         info?.run {
             progressScope.launch {
                 EhDB.putReadProgress(gid, startPage)
@@ -148,6 +159,16 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
      * no listing behind them, such as a gallery read from a server.
      */
     open val positionKey: String? get() = null
+
+    /**
+     * The files on a share this gallery read, if any.
+     *
+     * Closing releases exactly these from the SMB cache, so this is what decides
+     * the scope of a release: a file for an archive or an image, the folder for
+     * a gallery of loose pages. A loader that reads nothing remote leaves it
+     * empty, and closing it releases nothing.
+     */
+    open val cachedSources: List<SmbLocation> get() = emptyList()
 
     protected abstract fun getImageExtension(index: Int): String?
 

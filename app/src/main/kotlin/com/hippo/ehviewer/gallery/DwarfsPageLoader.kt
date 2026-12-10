@@ -109,6 +109,8 @@ suspend inline fun <T> useDwarfsPageLoader(
                 override fun getImageExtension(index: Int) = dwarfsPageName(handle, index)
                     .substringAfterLast('.', "")
 
+                override val cachedSources = listOfNotNull(location)
+
                 override fun save(index: Int, file: Path) = runCatching {
                     file.openFileDescriptor("w").use {
                         dwarfsReadPageToFd(handle, index, it.fd)
