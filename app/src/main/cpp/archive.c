@@ -66,46 +66,153 @@ typedef struct {
 #define MAX_PARALLEL_DECOMP 4
 #define max(a, b) ((a) > (b) ? (a) : (b))
 
+/*
+ * One open archive.
+ *
+ * This used to be a set of file-scope globals, which made the process hold one
+ * archive at a time: a second open replaced the first one's entry table and
+ * mapping, and closing either pulled the archive out from under the other. That
+ * pair is not hypothetical -- a conversion keeps running after the list is left,
+ * so it can be reading a share while a gallery is opened from the same one --
+ * and the failure it produces is a walk through a freed entry table, not an
+ * error message. So the state lives here, and every entry point takes the id of
+ * the archive it means.
+ */
+typedef struct {
+    /* What Java holds, and what every entry point looks the archive up by. */
+    uint64_t id;
+    /* Where the bytes come from: a mapping, or a share. */
+    void *addr;
+    size_t size;
+    bool is_smb;
+    uint64_t smb_handle;
+    /* Whether the map holds every regular file or only the playable ones.
+     *
+     * The reader wants the images: an archive is a gallery to it, and a text file
+     * in the middle is not a page. A conversion wants the file: it is rewriting a
+     * container, and what is in it is the archive's business, not ours. The two
+     * disagree about the map, so the mode is chosen when the archive is opened
+     * and every walk follows it. */
+    bool all_entries;
+    /* Whether this open reads the file once and never comes back.
+     *
+     * True for a conversion, which rewrites a whole archive: every byte is read
+     * exactly once, so a cached window would be evicted by the next one and would
+     * only push out a page a reader was going to hit. It also runs far faster
+     * than anyone turns pages, so it would win that contest every time. Reads for
+     * a one-pass source go straight to the share. */
+    bool stream_source;
+    /* The map. */
+    entry *entries;
+    size_t entry_count;
+    size_t entries_capacity;
+    ssize_t max_file_size;
+    /* libarchive contexts for reading pages in parallel, and the buffers they
+     * decode into. Per archive, because a buffer sized for one archive's largest
+     * entry must never be handed out for another's. */
+    archive_ctx *pool[CTX_POOL_SIZE];
+    void *decode_buffer[MAX_PARALLEL_DECOMP];
+    /* Password state. */
+    bool need_encrypt;
+    char *passwd;
+    /* The last thing libarchive said, so the reader can show why an archive
+     * opened with fewer entries than it holds -- a solid RAR4 stops at the first
+     * one, and "1 page" with no reason reads as the file being wrong. */
+    char last_error[256];
+} archive_handle;
+
+/*
+ * Live archives, by the id Java holds.
+ *
+ * Small on purpose: a process has a reader open and at most one conversion, so a
+ * fixed table makes lookup a scan of eight pointers rather than a hash. Ids are
+ * handed out once and never reused, so a caller holding a stale one finds
+ * nothing instead of someone else's archive.
+ */
+#define MAX_ARCHIVE_HANDLES 8
+static pthread_mutex_t handles_mutex = PTHREAD_MUTEX_INITIALIZER;
+static archive_handle *handles[MAX_ARCHIVE_HANDLES];
+static uint64_t next_handle_id = 1;
+/* Guards every archive's context pool. One lock rather than one per archive:
+ * the critical sections are a few pointer swaps. */
 static pthread_mutex_t ctx_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
-static archive_ctx **ctx_pool = NULL;
-static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void *decode_buffer[MAX_PARALLEL_DECOMP];
-static bool need_encrypt = false;
-static char *passwd = NULL;
-static void *archiveAddr = MAP_FAILED;
 
-/* The last thing libarchive said, so the reader can show why an archive opened
- * with fewer entries than it holds -- a solid RAR4 stops at the first one, and
- * "1 page" with no reason reads as the file being wrong. */
-static char last_error[256];
+static void archive_release_ctx(archive_ctx *ctx);
 
-static void remember_archive_error(struct archive *arc) {
-    const char *message = archive_error_string(arc);
-    snprintf(last_error, sizeof(last_error), "%s", message ? message : "unknown archive error");
+/* The archive an id names, or NULL when it is not open. */
+static archive_handle *archive_handle_get(uint64_t id) {
+    archive_handle *found = NULL;
+    if (id == 0)
+        return NULL;
+    pthread_mutex_lock(&handles_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_HANDLES; i++) {
+        if (handles[i] && handles[i]->id == id) {
+            found = handles[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&handles_mutex);
+    return found;
 }
-static size_t archiveSize = 0;
-static bool archiveIsSmb = false;
-static uint64_t archiveSmbHandle = 0;
-/* Whether the map holds every regular file or only the playable ones.
- *
- * The reader wants the images: an archive is a gallery to it, and a text file
- * in the middle is not a page. A conversion wants the file: it is rewriting a
- * container, and what is in it is the archive's business, not ours. The two
- * disagree about the map, so the mode is chosen when the archive is opened and
- * every walk below follows it. */
-static bool archiveAllEntries = false;
-/* Whether this open reads the file once and never comes back.
- *
- * True for a conversion, which rewrites a whole archive: every byte is read
- * exactly once, so a cached window would be evicted by the next one and would
- * only push out a page a reader was going to hit. It also runs far faster than
- * anyone turns pages, so it would win that contest every time. Reads for a
- * one-pass source go straight to the share. */
-static bool archiveStreamSource = false;
-static entry *entries = NULL;
-static size_t entryCount = 0;
-static size_t entries_capacity = 0;
-static ssize_t max_file_size = 0;
+
+/* A fresh archive in a free slot, or NULL when all of them are taken. */
+static archive_handle *archive_handle_new(void) {
+    archive_handle *ah = calloc(1, sizeof(archive_handle));
+    if (!ah)
+        return NULL;
+    ah->addr = MAP_FAILED;
+    ah->id = next_handle_id++;
+    pthread_mutex_lock(&handles_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_HANDLES; i++) {
+        if (!handles[i]) {
+            handles[i] = ah;
+            pthread_mutex_unlock(&handles_mutex);
+            return ah;
+        }
+    }
+    pthread_mutex_unlock(&handles_mutex);
+    /* Every slot taken: refuse rather than evict, because an evicted archive is
+     * one a caller is still reading from. */
+    free(ah);
+    return NULL;
+}
+
+/* Takes the archive out of the table and frees everything it holds. */
+static void archive_handle_free(archive_handle *ah) {
+    if (!ah)
+        return;
+    pthread_mutex_lock(&handles_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_HANDLES; i++) {
+        if (handles[i] == ah)
+            handles[i] = NULL;
+    }
+    pthread_mutex_unlock(&handles_mutex);
+    for (int i = 0; i < CTX_POOL_SIZE; i++)
+        archive_release_ctx(ah->pool[i]);
+    free(ah->passwd);
+    if (ah->addr != MAP_FAILED)
+        munmap(ah->addr, ah->size);
+    for (int i = 0; i < MAX_PARALLEL_DECOMP; ++i) {
+        /* Belt and braces: a duplicate in the pool would be freed twice here,
+         * and Scudo turns that into a process abort. */
+        for (int j = i + 1; j < MAX_PARALLEL_DECOMP; ++j) {
+            if (ah->decode_buffer[j] && ah->decode_buffer[j] == ah->decode_buffer[i])
+                ah->decode_buffer[j] = NULL;
+        }
+        free(ah->decode_buffer[i]);
+    }
+    if (ah->entries) {
+        for (size_t i = 0; i < ah->entry_count; ++i)
+            free((void *) ah->entries[i].filename);
+        free(ah->entries);
+    }
+    free(ah);
+}
+
+static void remember_archive_error(archive_handle *ah, struct archive *arc) {
+    const char *message = archive_error_string(arc);
+    snprintf(ah->last_error, sizeof(ah->last_error), "%s", message ? message : "unknown archive error");
+}
 
 /*
  * Remote sources cannot be mapped, so libarchive pulls from them through the
@@ -125,6 +232,11 @@ typedef struct {
     int64_t size;
     int64_t pos;
     uint8_t *window;
+    /* Whether the archive this reader belongs to is read once and never again;
+     * see `archive_handle.stream_source`. Carried here rather than read from a
+     * global because the callback has no other way to know which archive it is
+     * reading for. */
+    bool stream;
 } smb_reader;
 
 /* Implemented in Rust; see app/src/main/rust/src/ffi/archive.rs. */
@@ -167,7 +279,7 @@ static la_ssize_t smb_read_cb(struct archive *a, void *client_data, const void *
     size_t want = SMB_WINDOW_SIZE;
     if ((int64_t) want > reader->size - reader->pos)
         want = (size_t) (reader->size - reader->pos);
-    ssize_t got = smb_archive_read(reader->handle, (uint64_t) reader->pos, reader->window, want, archiveStreamSource);
+    ssize_t got = smb_archive_read(reader->handle, (uint64_t) reader->pos, reader->window, want, reader->stream);
     if (got < 0)
         return -1;
     /* A short result is not end-of-file. Only reaching the declared size is, and
@@ -256,8 +368,8 @@ static inline bool archive_entry_is_playable(struct archive_entry *entry) {
 }
 
 /* Whether this entry belongs in the map the archive was opened for. */
-static inline bool archive_entry_is_mapped(struct archive_entry *entry) {
-    return archiveAllEntries ? archive_entry_is_file(entry) : archive_entry_is_playable(entry);
+static inline bool archive_entry_is_mapped(archive_handle *ah, struct archive_entry *entry) {
+    return ah->all_entries ? archive_entry_is_file(entry) : archive_entry_is_playable(entry);
 }
 
 static inline int compare_entries(const void *a, const void *b) {
@@ -266,28 +378,34 @@ static inline int compare_entries(const void *a, const void *b) {
     return strnatcmp(fa, fb);
 }
 
-#define ADDR_IN_FILE_MAPPING(addr) (addr >= archiveAddr && addr < archiveAddr + archiveSize)
+/* Parameters are named so they cannot collide with the fields the expansion
+ * uses: a parameter called `addr` would rewrite `h_->addr` into the argument. */
+#define ADDR_IN_FILE_MAPPING(h_, p_) ((p_) >= (h_)->addr && (p_) < (h_)->addr + (h_)->size)
 
-static bool fill_entry_zero_copy(struct archive *arc, entry *entry) {
+static bool fill_entry_zero_copy(archive_handle *ah, struct archive *arc, entry *entry) {
     void *buffer = NULL;
     size_t buffer_size = 0;
     la_int64_t output_ofs = 0;
     archive_read_data_block(arc, (const void **) &buffer, &buffer_size, &output_ofs);
-    bool zero_copy = ADDR_IN_FILE_MAPPING(buffer) && !output_ofs && buffer_size == entry->size;
+    bool zero_copy = ADDR_IN_FILE_MAPPING(ah, buffer) && !output_ofs && buffer_size == entry->size;
     entry->addr = zero_copy ? buffer : NULL;
     return zero_copy;
 }
 
 /*
  * Read raw bytes from the archive source.
+ *
+ * `ctx` is the archive the read is for: this is handed to `zip_cd_read` as its
+ * callback context, which is the only place it is called from outside a context
+ * that already has the handle.
  */
 static bool archive_read_at(void *ctx, uint64_t offset, void *buf, size_t len) {
-    EH_UNUSED(ctx);
-    if (offset > archiveSize || len > archiveSize - offset)
+    archive_handle *ah = ctx;
+    if (!ah || offset > ah->size || len > ah->size - offset)
         return false;
-    if (archiveIsSmb)
-        return smb_archive_read(archiveSmbHandle, offset, buf, len, archiveStreamSource) == (ssize_t) len;
-    memcpy(buf, (const char *) archiveAddr + offset, len);
+    if (ah->is_smb)
+        return smb_archive_read(ah->smb_handle, offset, buf, len, ah->stream_source) == (ssize_t) len;
+    memcpy(buf, (const char *) ah->addr + offset, len);
     return true;
 }
 
@@ -309,9 +427,9 @@ static int by_local_offset(const void *a, const void *b) {
  * Returns 0 if the archive is not a zip this can read, leaving the caller to
  * fall back to the walk.
  */
-static size_t archive_map_entries_central_dir(bool sort) {
+static size_t archive_map_entries_central_dir(archive_handle *ah, bool sort) {
     zip_cd cd;
-    if (!zip_cd_read(&cd, archive_read_at, NULL, archiveSize))
+    if (!zip_cd_read(&cd, archive_read_at, ah, ah->size))
         return 0;
     /* libarchive walks entries ordered by local header offset, and `index` is
      * the position in that order, so the same ordering has to be used here. */
@@ -319,25 +437,25 @@ static size_t archive_map_entries_central_dir(bool sort) {
     size_t count = 0;
     for (size_t i = 0; i < cd.count; i++) {
         const zip_cd_entry *e = &cd.entries[i];
-        if (zip_cd_is_directory(e) || (!archiveAllEntries && !filename_is_playable_file(e->name)))
+        if (zip_cd_is_directory(e) || (!ah->all_entries && !filename_is_playable_file(e->name)))
             continue;
-        if (count == entries_capacity) {
-            entries_capacity = entries_capacity ? entries_capacity * 2 : 256;
-            entries = realloc(entries, entries_capacity * sizeof(entry));
+        if (count == ah->entries_capacity) {
+            ah->entries_capacity = ah->entries_capacity ? ah->entries_capacity * 2 : 256;
+            ah->entries = realloc(ah->entries, ah->entries_capacity * sizeof(entry));
         }
-        entries[count].filename = strdup(e->name);
-        entries[count].index = count;
-        entries[count].size = (ssize_t) e->usize;
+        ah->entries[count].filename = strdup(e->name);
+        ah->entries[count].index = count;
+        ah->entries[count].size = (ssize_t) e->usize;
         /* No mapping to point at, so no zero copy here. */
-        entries[count].addr = NULL;
-        entries[count].offset = e->offset;
-        entries[count].csize = e->csize;
-        entries[count].method = e->method;
-        max_file_size = max((ssize_t) e->usize, max_file_size);
+        ah->entries[count].addr = NULL;
+        ah->entries[count].offset = e->offset;
+        ah->entries[count].csize = e->csize;
+        ah->entries[count].method = e->method;
+        ah->max_file_size = max((ssize_t) e->usize, ah->max_file_size);
         count++;
     }
     zip_cd_free(&cd);
-    if (sort) qsort(entries, count, sizeof(entry), compare_entries);
+    if (sort) qsort(ah->entries, count, sizeof(entry), compare_entries);
     return count;
 }
 
@@ -349,16 +467,16 @@ static size_t archive_map_entries_central_dir(bool sort) {
  * first walk of the whole archive, and every entry in a walk costs a round trip
  * for its local header. One pass halves that.
  */
-static size_t archive_map_entries_index(archive_ctx *ctx, bool sort) {
+static size_t archive_map_entries_index(archive_handle *ah, archive_ctx *ctx, bool sort) {
     size_t count = 0;
     bool zero_copy = true;
     int status;
     while ((status = archive_read_next_header(ctx->arc, &ctx->entry)) == ARCHIVE_OK) {
         const char *name = archive_entry_pathname(ctx->entry);
-        if (archive_entry_is_mapped(ctx->entry)) {
-            if (count == entries_capacity) {
-                entries_capacity = entries_capacity ? entries_capacity * 2 : 256;
-                entries = realloc(entries, entries_capacity * sizeof(entry));
+        if (archive_entry_is_mapped(ah, ctx->entry)) {
+            if (count == ah->entries_capacity) {
+                ah->entries_capacity = ah->entries_capacity ? ah->entries_capacity * 2 : 256;
+                ah->entries = realloc(ah->entries, ah->entries_capacity * sizeof(entry));
             }
             /* The whole struct, not just the fields this function happens to
              * set: `addr` is written only by fill_entry_zero_copy, and that call
@@ -367,46 +485,46 @@ static size_t archive_map_entries_index(archive_ctx *ctx, bool sort) {
              * realloc'd slot held -- and a stale decode buffer there reads as a
              * mapped page, so extractToByteBuffer hands that garbage address to
              * Java as a direct buffer. */
-            memset(&entries[count], 0, sizeof(entry));
-            entries[count].filename = strdup(name);
-            entries[count].index = count;
+            memset(&ah->entries[count], 0, sizeof(entry));
+            ah->entries[count].filename = strdup(name);
+            ah->entries[count].index = count;
             ssize_t size = archive_entry_size(ctx->entry);
-            max_file_size = max(size, max_file_size);
-            entries[count].size = size;
+            ah->max_file_size = max(size, ah->max_file_size);
+            ah->entries[count].size = size;
             // We don't expect zero copy if first content can't do zero copy
             /* Zero copy can only be found where the archive is mapped, so
              * probing without a mapping only consumes the first entry's data
              * block for nothing. */
-            if (zero_copy && archiveAddr != MAP_FAILED)
-                zero_copy = fill_entry_zero_copy(ctx->arc, &entries[count]);
+            if (zero_copy && ah->addr != MAP_FAILED)
+                zero_copy = fill_entry_zero_copy(ah, ctx->arc, &ah->entries[count]);
             count++;
         }
     }
     if (status != ARCHIVE_EOF) {
         LOGE("archive walk stopped at entry %zu: %d %s", count, status,
              archive_error_string(ctx->arc) ? archive_error_string(ctx->arc) : "(no message)");
-        remember_archive_error(ctx->arc);
+        remember_archive_error(ah, ctx->arc);
     }
-    if (sort) qsort(entries, count, sizeof(entry), compare_entries);
+    if (sort) qsort(ah->entries, count, sizeof(entry), compare_entries);
     return count;
 }
 
-static void *acquire_decode_buffer() {
+static void *acquire_decode_buffer(archive_handle *ah) {
     void *addr = NULL;
-    pthread_mutex_lock(&buffer_mutex);
+    pthread_mutex_lock(&ctx_pool_mutex);
     for (int i = 0; i < MAX_PARALLEL_DECOMP; ++i) {
-        addr = decode_buffer[i];
+        addr = ah->decode_buffer[i];
         if (addr) {
-            decode_buffer[i] = NULL;
+            ah->decode_buffer[i] = NULL;
             break;
         }
     }
-    pthread_mutex_unlock(&buffer_mutex);
-    if (!addr) addr = malloc(max_file_size);
+    pthread_mutex_unlock(&ctx_pool_mutex);
+    if (!addr) addr = malloc(ah->max_file_size);
     return addr;
 }
 
-static void release_decode_buffer(void *buffer) {
+static void release_decode_buffer(archive_handle *ah, void *buffer) {
     /* Two slots holding one pointer is a double free in closeArchive, so a
      * buffer that is already in the pool must not be stored again. Java can
      * hand the same direct buffer back more than once, and a failed
@@ -414,21 +532,21 @@ static void release_decode_buffer(void *buffer) {
      * reach the pool at all. */
     if (!buffer)
         return;
-    pthread_mutex_lock(&buffer_mutex);
+    pthread_mutex_lock(&ctx_pool_mutex);
     for (int i = 0; i < MAX_PARALLEL_DECOMP; ++i) {
-        if (decode_buffer[i] == buffer) {
-            pthread_mutex_unlock(&buffer_mutex);
+        if (ah->decode_buffer[i] == buffer) {
+            pthread_mutex_unlock(&ctx_pool_mutex);
             return;
         }
     }
     for (int i = 0; i < MAX_PARALLEL_DECOMP; ++i) {
-        if (!decode_buffer[i]) {
-            decode_buffer[i] = buffer;
-            pthread_mutex_unlock(&buffer_mutex);
+        if (!ah->decode_buffer[i]) {
+            ah->decode_buffer[i] = buffer;
+            pthread_mutex_unlock(&ctx_pool_mutex);
             return;
         }
     }
-    pthread_mutex_unlock(&buffer_mutex);
+    pthread_mutex_unlock(&ctx_pool_mutex);
     free(buffer);
 }
 
@@ -440,9 +558,9 @@ static void archive_release_ctx(archive_ctx *ctx) {
     }
 }
 
-static archive_ctx *archive_alloc_ctx() {
+static archive_ctx *archive_alloc_ctx(archive_handle *ah) {
     archive_ctx *ctx = calloc(1, sizeof(archive_ctx));
-    last_error[0] = 0;
+    ah->last_error[0] = 0;
     ctx->arc = archive_read_new();
     ctx->using = 1;
     archive_read_support_format_tar(ctx->arc);
@@ -457,18 +575,19 @@ static archive_ctx *archive_alloc_ctx() {
     archive_read_support_filter_gzip(ctx->arc);
     archive_read_support_filter_xz(ctx->arc);
     archive_read_set_option(ctx->arc, "zip", "ignorecrc32", "1");
-    if (passwd)
-        archive_read_add_passphrase(ctx->arc, passwd);
+    if (ah->passwd)
+        archive_read_add_passphrase(ctx->arc, ah->passwd);
     int err;
-    if (archiveIsSmb) {
+    if (ah->is_smb) {
         smb_reader *reader = calloc(1, sizeof(smb_reader));
         if (!reader) {
             archive_read_free(ctx->arc);
             free(ctx);
             return NULL;
         }
-        reader->handle = archiveSmbHandle;
-        reader->size = (int64_t) archiveSize;
+        reader->handle = ah->smb_handle;
+        reader->size = (int64_t) ah->size;
+        reader->stream = ah->stream_source;
         /* The callbacks have to be in place before open1, because the format
          * bidders run during it and the seekable Zip bidder is the one that
          * decides to read through the central directory. */
@@ -479,11 +598,11 @@ static archive_ctx *archive_alloc_ctx() {
         archive_read_set_close_callback(ctx->arc, smb_close_cb);
         err = archive_read_open1(ctx->arc);
     } else {
-        err = archive_read_open_memory(ctx->arc, archiveAddr, archiveSize);
+        err = archive_read_open_memory(ctx->arc, ah->addr, ah->size);
     }
     if (err < ARCHIVE_OK) {
         LOGE("%s%s", "Open archive failed: ", archive_error_string(ctx->arc));
-        remember_archive_error(ctx->arc);
+        remember_archive_error(ah, ctx->arc);
         archive_read_free(ctx->arc);
         free(ctx);
         return NULL;
@@ -491,9 +610,9 @@ static archive_ctx *archive_alloc_ctx() {
     return ctx;
 }
 
-static int archive_skip_to_index(archive_ctx *ctx, int index) {
+static int archive_skip_to_index(archive_handle *ah, archive_ctx *ctx, int index) {
     while (archive_read_next_header(ctx->arc, &ctx->entry) == ARCHIVE_OK) {
-        if (!archive_entry_is_mapped(ctx->entry))
+        if (!archive_entry_is_mapped(ah, ctx->entry))
             continue;
         if (ctx->next_index++ == index) {
             return ctx->next_index - 1;
@@ -502,19 +621,19 @@ static int archive_skip_to_index(archive_ctx *ctx, int index) {
     return ARCHIVE_FATAL;
 }
 
-static int archive_get_ctx(archive_ctx **ctxptr, int idx) {
+static int archive_get_ctx(archive_handle *ah, archive_ctx **ctxptr, int idx) {
     int ret;
     archive_ctx *ctx = NULL;
     pthread_mutex_lock(&ctx_pool_mutex);
     for (int i = 0; i < CTX_POOL_SIZE; i++) {
-        if (!ctx_pool[i])
+        if (!ah->pool[i])
             continue;
-        if (ctx_pool[i]->using)
+        if (ah->pool[i]->using)
             continue;
-        if (ctx_pool[i]->next_index > idx)
+        if (ah->pool[i]->next_index > idx)
             continue;
-        if (!ctx || ctx_pool[i]->next_index > ctx->next_index)
-            ctx = ctx_pool[i];
+        if (!ctx || ah->pool[i]->next_index > ctx->next_index)
+            ctx = ah->pool[i];
         if (ctx->next_index == idx)
             break;
     }
@@ -526,28 +645,28 @@ static int archive_get_ctx(archive_ctx **ctxptr, int idx) {
         archive_ctx *victimCtx = NULL;
         int victimIdx = 0;
         int replace = 1;
-        ctx = archive_alloc_ctx();
+        ctx = archive_alloc_ctx(ah);
         if (!ctx)
             return ARCHIVE_FATAL;
         pthread_mutex_lock(&ctx_pool_mutex);
         for (int i = 0; i < CTX_POOL_SIZE; i++) {
-            if (!ctx_pool[i]) {
-                ctx_pool[i] = ctx;
+            if (!ah->pool[i]) {
+                ah->pool[i] = ctx;
                 replace = 0;
                 break;
             }
-            if (ctx_pool[i]->using)
+            if (ah->pool[i]->using)
                 continue;
-            if (!victimCtx || ctx_pool[i]->next_index > victimCtx->next_index) {
-                victimCtx = ctx_pool[i];
+            if (!victimCtx || ah->pool[i]->next_index > victimCtx->next_index) {
+                victimCtx = ah->pool[i];
                 victimIdx = i;
             }
         }
-        if (replace) ctx_pool[victimIdx] = ctx;
+        if (replace) ah->pool[victimIdx] = ctx;
         pthread_mutex_unlock(&ctx_pool_mutex);
         if (replace) archive_release_ctx(victimCtx);
     }
-    ret = archive_skip_to_index(ctx, idx);
+    ret = archive_skip_to_index(ah, ctx, idx);
     if (ret != idx) {
         ret = archive_errno(ctx->arc);
         LOGE("Skip to index failed: %s", archive_error_string(ctx->arc));
@@ -557,8 +676,8 @@ static int archive_get_ctx(archive_ctx **ctxptr, int idx) {
          * libarchive looks like. */
         pthread_mutex_lock(&ctx_pool_mutex);
         for (int i = 0; i < CTX_POOL_SIZE; i++)
-            if (ctx_pool[i] == ctx)
-                ctx_pool[i] = NULL;
+            if (ah->pool[i] == ctx)
+                ah->pool[i] = NULL;
         pthread_mutex_unlock(&ctx_pool_mutex);
         archive_release_ctx(ctx);
         return ret;
@@ -567,25 +686,24 @@ static int archive_get_ctx(archive_ctx **ctxptr, int idx) {
     return 0;
 }
 
-static int archive_open_common(jboolean sort_entries, jboolean all_entries) {
-    archiveAllEntries = all_entries;
+static int archive_open_common(archive_handle *ah, jboolean sort_entries, jboolean all_entries) {
+    ah->all_entries = all_entries;
     archive_ctx *ctx = NULL;
-    ctx_pool = calloc(CTX_POOL_SIZE, sizeof(archive_ctx **));
-    ctx = archive_alloc_ctx();
+    ctx = archive_alloc_ctx(ah);
     if (!ctx) return 0;
 
     /* A remote archive lists from its central directory; that is one contiguous
      * read instead of a round trip per entry. Anything the parser cannot handle
      * falls through to libarchive's walk, as does every local archive. */
-    if (archiveIsSmb)
-        entryCount = archive_map_entries_central_dir(sort_entries);
-    if (!entryCount) {
+    if (ah->is_smb)
+        ah->entry_count = archive_map_entries_central_dir(ah, sort_entries);
+    if (!ah->entry_count) {
         /* One walk for both the count and the map. Walking once to count and
          * again to fill meant paying for every entry's local header twice. */
-        entryCount = archive_map_entries_index(ctx, sort_entries);
+        ah->entry_count = archive_map_entries_index(ah, ctx, sort_entries);
     }
-    LOGI("%s%zu%s", "Found ", entryCount, " images in archive");
-    if (!entryCount) {
+    LOGI("%s%zu%s", "Found ", ah->entry_count, " images in archive");
+    if (!ah->entry_count) {
         LOGE("%s%s", "Archive read failed: ", archive_error_string(ctx->arc));
         archive_release_ctx(ctx);
         return 0;
@@ -595,44 +713,90 @@ static int archive_open_common(jboolean sort_entries, jboolean all_entries) {
     int encryptRet = archive_read_has_encrypted_entries(ctx->arc);
     switch (encryptRet) {
         case 1: // At lease 1 encrypted entry
-            need_encrypt = true;
+            ah->need_encrypt = true;
             break;
         case 0: // format supports but no encrypted entry found
         default:
-            need_encrypt = false;
+            ah->need_encrypt = false;
     }
 
-    if (!archiveIsSmb) {
+    if (!ah->is_smb) {
         int format = archive_format(ctx->arc);
         switch (format) {
             case ARCHIVE_FORMAT_ZIP:
             case ARCHIVE_FORMAT_RAR_V5:
-                madvise_log_if_error(archiveAddr, archiveSize, MADV_SEQUENTIAL);
+                madvise_log_if_error(ah->addr, ah->size, MADV_SEQUENTIAL);
                 break;
             case ARCHIVE_FORMAT_7ZIP: // Seek is bad
-                madvise_log_if_error(archiveAddr, archiveSize, MADV_RANDOM);
+                madvise_log_if_error(ah->addr, ah->size, MADV_RANDOM);
                 break;
             default:;
         }
     }
     archive_release_ctx(ctx);
-    return (int) entryCount;
+    return (int) ah->entry_count;
 }
 
-JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_openArchive(JNIEnv *env, jclass thiz, jint fd, jlong size, jboolean sort_entries) {
-    EH_UNUSED(env);
-    EH_UNUSED(thiz);
-    archiveAddr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (archiveAddr == MAP_FAILED) {
-        LOGE("%s%s", "mmap failed with error ", strerror(errno));
-        return 0;
+/*
+ * What an open hands back: `[id, entryCount]`.
+ *
+ * A zero count means the archive could not be read. The id is still live in that
+ * case, because the reason lives with it (`lastArchiveError`), and the caller
+ * closes it either way -- so the shape is the same on both paths and nothing has
+ * to remember which one it is on.
+ */
+static jlongArray archive_open_result(JNIEnv *env, archive_handle *ah, int count) {
+    jlong values[2];
+    values[0] = ah ? (jlong) ah->id : 0;
+    values[1] = (jlong) count;
+    jlongArray array = (*env)->NewLongArray(env, 2);
+    if (array)
+        (*env)->SetLongArrayRegion(env, array, 0, 2, values);
+    return array;
+}
+
+/* Opens a mapped archive, or reports why it could not be mapped. */
+static jlongArray archive_open_mapped(JNIEnv *env, jint fd, jlong size, jboolean sort_entries, jboolean all_entries) {
+    archive_handle *ah = archive_handle_new();
+    if (!ah) {
+        LOGE("%s", "No room for another archive");
+        return archive_open_result(env, NULL, 0);
     }
-    archiveSize = size;
-    archiveIsSmb = false;
-    archiveSmbHandle = 0;
-    archiveStreamSource = false;
-    return archive_open_common(sort_entries, false);
+    void *addr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (addr == MAP_FAILED) {
+        LOGE("%s%s", "mmap failed with error ", strerror(errno));
+        archive_handle_free(ah);
+        return archive_open_result(env, NULL, 0);
+    }
+    ah->addr = addr;
+    ah->size = (size_t) size;
+    ah->is_smb = false;
+    return archive_open_result(env, ah, archive_open_common(ah, sort_entries, all_entries));
+}
+
+/* Opens an archive that lives on a share; see `openArchiveSmb`. */
+static jlongArray archive_open_smb(JNIEnv *env, jlong handle, jlong size, jboolean sort_entries, jboolean all_entries, jboolean stream) {
+    if (handle <= 0 || size <= 0) {
+        LOGE("%s", "Invalid SMB archive source");
+        return archive_open_result(env, NULL, 0);
+    }
+    archive_handle *ah = archive_handle_new();
+    if (!ah) {
+        LOGE("%s", "No room for another archive");
+        return archive_open_result(env, NULL, 0);
+    }
+    ah->addr = MAP_FAILED;
+    ah->size = (size_t) size;
+    ah->is_smb = true;
+    ah->smb_handle = (uint64_t) handle;
+    ah->stream_source = stream;
+    return archive_open_result(env, ah, archive_open_common(ah, sort_entries, all_entries));
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_hippo_ehviewer_jni_ArchiveKt_openArchive(JNIEnv *env, jclass thiz, jint fd, jlong size, jboolean sort_entries) {
+    EH_UNUSED(thiz);
+    return archive_open_mapped(env, fd, size, sort_entries, false);
 }
 
 /*
@@ -641,22 +805,12 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchive(JNIEnv *env, jclass thiz, jint
  * be mapped nor seeked, both of which reading an archive needs.
  *
  * `stream` is for a caller that reads the file once -- a conversion -- and keeps
- * none of it: see `archiveStreamSource`.
+ * none of it: see `stream_source`.
  */
-JNIEXPORT jint JNICALL
+JNIEXPORT jlongArray JNICALL
 Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmb(JNIEnv *env, jclass thiz, jlong handle, jlong size, jboolean sort_entries, jboolean stream) {
-    EH_UNUSED(env);
     EH_UNUSED(thiz);
-    if (handle <= 0 || size <= 0) {
-        LOGE("%s", "Invalid SMB archive source");
-        return 0;
-    }
-    archiveAddr = MAP_FAILED;
-    archiveSize = (size_t) size;
-    archiveIsSmb = true;
-    archiveSmbHandle = (uint64_t) handle;
-    archiveStreamSource = stream;
-    return archive_open_common(sort_entries, false);
+    return archive_open_smb(env, handle, size, sort_entries, false, stream);
 }
 
 /*
@@ -668,36 +822,16 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmb(JNIEnv *env, jclass thiz, j
  * reader wants the opposite of both, which is why this is a second entry point
  * and not a flag the reader has to remember to turn off.
  */
-JNIEXPORT jint JNICALL
+JNIEXPORT jlongArray JNICALL
 Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveAll(JNIEnv *env, jclass thiz, jint fd, jlong size) {
-    EH_UNUSED(env);
     EH_UNUSED(thiz);
-    archiveAddr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (archiveAddr == MAP_FAILED) {
-        LOGE("%s%s", "mmap failed with error ", strerror(errno));
-        return 0;
-    }
-    archiveSize = size;
-    archiveIsSmb = false;
-    archiveSmbHandle = 0;
-    archiveStreamSource = false;
-    return archive_open_common(false, true);
+    return archive_open_mapped(env, fd, size, false, true);
 }
 
-JNIEXPORT jint JNICALL
+JNIEXPORT jlongArray JNICALL
 Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmbAll(JNIEnv *env, jclass thiz, jlong handle, jlong size, jboolean stream) {
-    EH_UNUSED(env);
     EH_UNUSED(thiz);
-    if (handle <= 0 || size <= 0) {
-        LOGE("%s", "Invalid SMB archive source");
-        return 0;
-    }
-    archiveAddr = MAP_FAILED;
-    archiveSize = (size_t) size;
-    archiveIsSmb = true;
-    archiveSmbHandle = (uint64_t) handle;
-    archiveStreamSource = stream;
-    return archive_open_common(false, true);
+    return archive_open_smb(env, handle, size, false, true, stream);
 }
 
 /*
@@ -711,7 +845,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_openArchiveSmbAll(JNIEnv *env, jclass thiz
  * Returns false when the entry is not stored (deflated needs libarchive) or a
  * read fails, leaving the caller to fall back to the walk.
  */
-static bool archive_read_stored_entry(const entry *entry, void *buf, size_t size) {
+static bool archive_read_stored_entry(archive_handle *ah, const entry *entry, void *buf, size_t size) {
     /* Stored (copied straight through) and deflated (inflated here) are both
      * reachable without walking. Anything else still needs libarchive. */
     if (entry->offset == 0 || entry->csize == 0 || entry->csize > UINT_MAX || size > UINT_MAX)
@@ -719,21 +853,21 @@ static bool archive_read_stored_entry(const entry *entry, void *buf, size_t size
     if (entry->method != 0 && entry->method != 8)
         return false;
     uint8_t hdr[30];
-    if (!archive_read_at(NULL, entry->offset, hdr, sizeof(hdr)))
+    if (!archive_read_at(ah, entry->offset, hdr, sizeof(hdr)))
         return false;
     uint16_t name_len = (uint16_t) (hdr[26] | (hdr[27] << 8));
     uint16_t extra_len = (uint16_t) (hdr[28] | (hdr[29] << 8));
     uint64_t data_offset = entry->offset + 30 + name_len + extra_len;
 
     if (entry->method == 0)
-        return entry->csize == (uint64_t) size && archive_read_at(NULL, data_offset, buf, size);
+        return entry->csize == (uint64_t) size && archive_read_at(ah, data_offset, buf, size);
 
     /* Deflate is a raw stream inside a zip, so a negative window size tells zlib
      * not to expect a zlib header. */
     uint8_t *compressed = malloc(entry->csize);
     if (!compressed)
         return false;
-    bool ok = archive_read_at(NULL, data_offset, compressed, entry->csize);
+    bool ok = archive_read_at(ah, data_offset, compressed, entry->csize);
     if (ok) {
         z_stream strm;
         memset(&strm, 0, sizeof(strm));
@@ -752,10 +886,12 @@ static bool archive_read_stored_entry(const entry *entry, void *buf, size_t size
 }
 
 JNIEXPORT jobject JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_extractToByteBuffer(JNIEnv *env, jclass thiz, jint index) {
-    EH_UNUSED(env);
+Java_com_hippo_ehviewer_jni_ArchiveKt_extractToByteBuffer(JNIEnv *env, jclass thiz, jlong archive, jint index) {
     EH_UNUSED(thiz);
-    entry *entry = &entries[index];
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah || !ah->entries || index < 0 || (size_t) index >= ah->entry_count)
+        return NULL;
+    entry *entry = &ah->entries[index];
     ssize_t size = entry->size;
     if (entry->addr) {
         return (*env)->NewDirectByteBuffer(env, entry->addr, size);
@@ -763,19 +899,19 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_extractToByteBuffer(JNIEnv *env, jclass th
     /* Stored entries are reachable directly, which is what keeps a resumed read
      * from walking the whole archive to get to a late page. */
     if ((entry->method == 0 || entry->method == 8) && entry->offset != 0) {
-        void *direct = acquire_decode_buffer();
-        if (archive_read_stored_entry(entry, direct, size)) {
+        void *direct = acquire_decode_buffer(ah);
+        if (archive_read_stored_entry(ah, entry, direct, size)) {
             return (*env)->NewDirectByteBuffer(env, direct, size);
         }
-        release_decode_buffer(direct);
+        release_decode_buffer(ah, direct);
     }
     {
         archive_ctx *ctx = NULL;
         /* archive_get_ctx returns 0 on success. Entering this block on failure
          * dereferenced a null context -- which is what a dropped SMB session
          * leads to, because the archive cannot be reopened after it. */
-        if (archive_get_ctx(&ctx, entry->index) == 0) {
-            void *addr = acquire_decode_buffer();
+        if (archive_get_ctx(ah, &ctx, entry->index) == 0) {
+            void *addr = acquire_decode_buffer(ah);
             ssize_t bytes = archive_read_data(ctx->arc, addr, size);
             ctx->using = 0;
             if (bytes == size) {
@@ -787,7 +923,7 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_extractToByteBuffer(JNIEnv *env, jclass th
                     LOGE("%s", "No enough data read, WTF?");
                 }
             }
-            release_decode_buffer(addr);
+            release_decode_buffer(ah, addr);
         } else {
             LOGE("%s%d", "No archive context available for entry ", entry->index);
         }
@@ -796,10 +932,11 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_extractToByteBuffer(JNIEnv *env, jclass th
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_lastArchiveError(JNIEnv *env, jclass thiz) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_lastArchiveError(JNIEnv *env, jclass thiz, jlong archive) {
     EH_UNUSED(thiz);
-    if (!last_error[0]) return NULL;
-    return (*env)->NewStringUTF(env, last_error);
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah || !ah->last_error[0]) return NULL;
+    return (*env)->NewStringUTF(env, ah->last_error);
 }
 
 /*
@@ -810,11 +947,12 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_lastArchiveError(JNIEnv *env, jclass thiz)
  * and not just its extension.
  */
 JNIEXPORT jstring JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_archiveEntryName(JNIEnv *env, jclass thiz, jint index) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_archiveEntryName(JNIEnv *env, jclass thiz, jlong archive, jint index) {
     EH_UNUSED(thiz);
-    if (entries == NULL || index < 0 || (size_t) index >= entryCount)
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah || ah->entries == NULL || index < 0 || (size_t) index >= ah->entry_count)
         return NULL;
-    return (*env)->NewStringUTF(env, entries[index].filename);
+    return (*env)->NewStringUTF(env, ah->entries[index].filename);
 }
 
 /*
@@ -826,72 +964,46 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_archiveEntryName(JNIEnv *env, jclass thiz,
  * does for a real file.
  */
 JNIEXPORT jlong JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_archiveEntrySize(JNIEnv *env, jclass thiz, jint index) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_archiveEntrySize(JNIEnv *env, jclass thiz, jlong archive, jint index) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
-    if (entries == NULL || index < 0 || (size_t) index >= entryCount)
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah || ah->entries == NULL || index < 0 || (size_t) index >= ah->entry_count)
         return -1;
-    return (jlong) entries[index].size;
+    return (jlong) ah->entries[index].size;
 }
 
 JNIEXPORT void JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_closeArchive(JNIEnv *env, jclass thiz) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_closeArchive(JNIEnv *env, jclass thiz, jlong archive) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
-    if (ctx_pool) {
-        for (int i = 0; i < CTX_POOL_SIZE; i++)
-            archive_release_ctx(ctx_pool[i]);
-        free(ctx_pool);
-        ctx_pool = NULL;
-    }
-    free(passwd);
-    passwd = NULL;
-    need_encrypt = false;
-    if (archiveAddr != MAP_FAILED) {
-        munmap(archiveAddr, archiveSize);
-        archiveAddr = MAP_FAILED;
-    }
-    for (int i = 0; i < MAX_PARALLEL_DECOMP; ++i) {
-        /* Belt and braces: a duplicate in the pool would be freed twice here,
-         * and Scudo turns that into a process abort. */
-        for (int j = i + 1; j < MAX_PARALLEL_DECOMP; ++j) {
-            if (decode_buffer[j] && decode_buffer[j] == decode_buffer[i])
-                decode_buffer[j] = NULL;
-        }
-        free(decode_buffer[i]);
-        decode_buffer[i] = NULL;
-    }
-    max_file_size = 0;
-    archiveStreamSource = false;
-    if (entries) {
-        for (int i = 0; i < entryCount; ++i) {
-            free((void *) entries[i].filename);
-        }
-        free(entries);
-        entries = NULL;
-    }
-    entryCount = 0;
-    entries_capacity = 0;
+    archive_handle_free(archive_handle_get((uint64_t) archive));
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_needPassword(JNIEnv *env, jclass thiz) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_needPassword(JNIEnv *env, jclass thiz, jlong archive) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
-    return need_encrypt;
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    return ah ? ah->need_encrypt : false;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_providePassword(JNIEnv *env, jclass thiz, jstring str) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_providePassword(JNIEnv *env, jclass thiz, jlong archive, jstring str) {
     EH_UNUSED(thiz);
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah)
+        return false;
     struct archive_entry *entry;
     archive_ctx *ctx;
     jboolean ret = true;
     int len = (*env)->GetStringUTFLength(env, str);
-    passwd = realloc(passwd, len + 1);
-    (*env)->GetStringUTFRegion(env, str, 0, len, passwd);
-    passwd[len] = 0;
-    ctx = archive_alloc_ctx();
+    ah->passwd = realloc(ah->passwd, len + 1);
+    (*env)->GetStringUTFRegion(env, str, 0, len, ah->passwd);
+    ah->passwd[len] = 0;
+    ctx = archive_alloc_ctx(ah);
+    if (!ctx)
+        return false;
     char tmpBuf[4096];
     while (archive_read_next_header(ctx->arc, &entry) == ARCHIVE_OK) {
         if (!archive_entry_is_playable(entry))
@@ -909,28 +1021,36 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_providePassword(JNIEnv *env, jclass thiz, 
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_getExtension(JNIEnv *env, jclass thiz, jint index) {
-    EH_UNUSED(env);
+Java_com_hippo_ehviewer_jni_ArchiveKt_getExtension(JNIEnv *env, jclass thiz, jlong archive, jint index) {
     EH_UNUSED(thiz);
-    const char *ext = strrchr(entries[index].filename, '.') + 1;
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    /* An empty string rather than null: the extension is a name, and the caller
+     * concatenates it. Reaching either of these means the archive was closed
+     * under a live reader, which is a bug in the caller, not a page to fail. */
+    if (!ah || ah->entries == NULL || index < 0 || (size_t) index >= ah->entry_count)
+        return (*env)->NewStringUTF(env, "");
+    const char *ext = strrchr(ah->entries[index].filename, '.') + 1;
     return (*env)->NewStringUTF(env, ext);
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_extractToFd(JNIEnv *env, jclass thiz, jint index, jint fd) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_extractToFd(JNIEnv *env, jclass thiz, jlong archive, jint index, jint fd) {
     EH_UNUSED(env);
     EH_UNUSED(thiz);
-    entry *e = &entries[index];
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah || ah->entries == NULL || index < 0 || (size_t) index >= ah->entry_count)
+        return false;
+    entry *e = &ah->entries[index];
     if ((e->method == 0 || e->method == 8) && e->offset != 0) {
-        void *buf = acquire_decode_buffer();
-        bool ok = archive_read_stored_entry(e, buf, e->size) && write(fd, buf, e->size) == e->size;
-        release_decode_buffer(buf);
+        void *buf = acquire_decode_buffer(ah);
+        bool ok = archive_read_stored_entry(ah, e, buf, e->size) && write(fd, buf, e->size) == e->size;
+        release_decode_buffer(ah, buf);
         return ok;
     }
     index = e->index;
     archive_ctx *ctx = NULL;
     int ret;
-    ret = archive_get_ctx(&ctx, index);
+    ret = archive_get_ctx(ah, &ctx, index);
     if (!ret) {
         ret = archive_read_data_into_fd(ctx->arc, fd);
         ctx->using = 0;
@@ -938,12 +1058,27 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_extractToFd(JNIEnv *env, jclass thiz, jint
     return ret == ARCHIVE_OK;
 }
 
+/*
+ * Gives a page buffer back.
+ *
+ * The buffer belongs to one archive's pool, and the caller may hand it back
+ * after that archive is closed -- a page keeps its bytes until the page cache
+ * drops it, which is later than the gallery. A buffer whose archive is gone is
+ * freed rather than pooled, which is the only correct thing left to do with it.
+ */
 JNIEXPORT void JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_releaseByteBuffer(JNIEnv *env, jclass thiz, jobject buffer) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_releaseByteBuffer(JNIEnv *env, jclass thiz, jlong archive, jobject buffer) {
     EH_UNUSED(thiz);
     void *addr = (*env)->GetDirectBufferAddress(env, buffer);
-    if (addr && !ADDR_IN_FILE_MAPPING(addr)) {
-        release_decode_buffer(addr);
+    if (!addr)
+        return;
+    archive_handle *ah = archive_handle_get((uint64_t) archive);
+    if (!ah) {
+        free(addr);
+        return;
+    }
+    if (!ADDR_IN_FILE_MAPPING(ah, addr)) {
+        release_decode_buffer(ah, addr);
     }
 }
 

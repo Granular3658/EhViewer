@@ -63,12 +63,12 @@ suspend inline fun <T> useArchivePageLoader(
         // the descriptor for a remote file is a pipe, and a pipe can neither be
         // mapped nor seeked, which reading an archive needs both of.
         val location = if (file.isSmb) SmbLocation.parse(file) else null
-        val size = if (location != null) {
+        val opened = if (location != null) {
             val handle = SmbRepository.open(location)
             install(
                 { openArchiveSmb(handle.value, handle.size, sortEntries, false) },
-                { _, _ ->
-                    closeArchive()
+                { opened, _ ->
+                    closeArchive(opened[0])
                     SmbRepository.close(handle.value)
                 },
             )
@@ -76,20 +76,24 @@ suspend inline fun <T> useArchivePageLoader(
             val pfd = install(file.openFileDescriptor("r"))
             install(
                 { openArchive(pfd.fd, pfd.statSize, sortEntries) },
-                { _, _ -> closeArchive() },
+                { opened, _ -> closeArchive(opened[0]) },
             )
         }
-        check(size > 0) { lastArchiveError() ?: "Archive have no content!" }
+        // A zero count is a failed open, and the handle is live either way so the
+        // reason can be read off it before the scope closes it.
+        val archive = opened[0]
+        val size = opened[1].toInt()
+        check(size > 0) { lastArchiveError(archive) ?: "Archive have no content!" }
         // An archive that opened with fewer entries than it holds says why here:
         // a solid RAR4 stops at the first one, and "1 page" with no reason reads
         // as the file being wrong rather than the format being unreadable.
-        lastArchiveError()?.let { reason ->
+        lastArchiveError(archive)?.let { reason ->
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(appCtx, reason, Toast.LENGTH_LONG).show()
             }
         }
-        if (needPassword() && archivePasswds.none(::providePassword)) {
-            archivePasswds += passwdProvider(::providePassword)
+        if (needPassword(archive) && archivePasswds.none { providePassword(archive, it) }) {
+            archivePasswds += passwdProvider { providePassword(archive, it) }
         }
         val loader = install(
             object : PageLoader(this, info, startPage, size, hasAds) {
@@ -101,13 +105,13 @@ suspend inline fun <T> useArchivePageLoader(
                     }
                 }
 
-                override fun getImageExtension(index: Int) = getExtension(index)
+                override fun getImageExtension(index: Int) = getExtension(archive, index)
 
                 override val cachedSources = listOfNotNull(location)
 
                 override fun save(index: Int, file: Path) = runCatching {
                     file.openFileDescriptor("w").use {
-                        extractToFd(index, it.fd)
+                        extractToFd(archive, index, it.fd)
                     }
                 }.getOrElse {
                     logcat(it)
@@ -115,10 +119,10 @@ suspend inline fun <T> useArchivePageLoader(
                 }
 
                 override suspend fun openSource(index: Int): ImageSource {
-                    val buffer = extractToByteBuffer(index)
+                    val buffer = extractToByteBuffer(archive, index)
                     checkNotNull(buffer) { "Extract archive content $index failed!" }
                     check(buffer.isDirect)
-                    return byteBufferSource(buffer) { releaseByteBuffer(buffer) }
+                    return byteBufferSource(buffer) { releaseByteBuffer(archive, buffer) }
                 }
 
                 override fun prefetchPages(pages: List<Int>, bounds: IntRange) = Unit

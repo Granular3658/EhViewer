@@ -146,7 +146,7 @@ suspend fun convertArchive(
     val reader = openReader(source, sourceSize)
     val converted = try {
         val count = reader.entryCount
-        check(count > 0) { lastArchiveError() ?: "The archive holds no entries" }
+        check(count > 0) { reader.error ?: "The archive holds no entries" }
         val needsSizes = format == Settings.ARCHIVE_CBZ
         val entries = (0 until count).map { index ->
             val size = reader.sizeOf(index)
@@ -226,7 +226,7 @@ suspend fun convertGalleryArchive(
     val reader = openReader(source, sourceSize, all = false)
     try {
         val count = reader.entryCount
-        check(count > 0) { lastArchiveError() ?: "The archive holds no entries" }
+        check(count > 0) { reader.error ?: "The archive holds no entries" }
         val entries = (0 until count).map { index ->
             // Named by position, not by the name it came in with: the gallery's
             // order is the reader's, and a name is what says which page is which.
@@ -357,7 +357,7 @@ suspend fun extractArchive(
     var written = 0L
     try {
         val count = reader.entryCount
-        check(count > 0) { lastArchiveError() ?: "The archive holds no entries" }
+        check(count > 0) { reader.error ?: "The archive holds no entries" }
         // One length per entry, read from the source's own table before the first
         // byte moves, so the bar counts bytes rather than entries.
         val sizes = (0 until count).map { reader.sizeOf(it).coerceAtLeast(0) }
@@ -586,38 +586,47 @@ private fun openWriter(fd: Int, dwarfs: Boolean): Writer = if (dwarfs) {
 /** The entries of an archive, whichever of the two formats it is in. */
 private interface SourceReader : AutoCloseable {
     val entryCount: Int
+
+    /** Why the open came up short, when it did. */
+    val error: String?
     fun nameOf(index: Int): String
     fun sizeOf(index: Int): Long
     fun copyTo(index: Int, fd: Int): Boolean
 }
 
-private class ArchiveReader(private val handle: Long, override val entryCount: Int) : SourceReader {
-    override fun nameOf(index: Int) = archiveEntryName(index) ?: entryName(index, getExtension(index))
+private class ArchiveReader(private val handle: Long, private val archive: Long, override val entryCount: Int) : SourceReader {
+    override val error = lastArchiveError(archive)
 
-    override fun sizeOf(index: Int) = archiveEntrySize(index)
+    override fun nameOf(index: Int) = archiveEntryName(archive, index) ?: entryName(index, getExtension(archive, index))
 
-    override fun copyTo(index: Int, fd: Int) = extractToFd(index, fd)
+    override fun sizeOf(index: Int) = archiveEntrySize(archive, index)
+
+    override fun copyTo(index: Int, fd: Int) = extractToFd(archive, index, fd)
 
     override fun close() {
-        closeArchive()
+        closeArchive(archive)
         SmbRepository.close(handle)
     }
 }
 
-private class LocalArchiveReader(private val pfd: ParcelFileDescriptor, override val entryCount: Int) : SourceReader {
-    override fun nameOf(index: Int) = archiveEntryName(index) ?: entryName(index, getExtension(index))
+private class LocalArchiveReader(private val pfd: ParcelFileDescriptor, private val archive: Long, override val entryCount: Int) : SourceReader {
+    override val error = lastArchiveError(archive)
 
-    override fun sizeOf(index: Int) = archiveEntrySize(index)
+    override fun nameOf(index: Int) = archiveEntryName(archive, index) ?: entryName(index, getExtension(archive, index))
 
-    override fun copyTo(index: Int, fd: Int) = extractToFd(index, fd)
+    override fun sizeOf(index: Int) = archiveEntrySize(archive, index)
+
+    override fun copyTo(index: Int, fd: Int) = extractToFd(archive, index, fd)
 
     override fun close() {
-        closeArchive()
+        closeArchive(archive)
         pfd.close()
     }
 }
 
 private class LocalDwarfsReader(private val pfd: ParcelFileDescriptor, private val image: Long, override val entryCount: Int) : SourceReader {
+    override val error = null
+
     override fun nameOf(index: Int) = dwarfsPageName(image, index)
 
     override fun sizeOf(index: Int) = dwarfsPageSize(image, index)
@@ -631,6 +640,8 @@ private class LocalDwarfsReader(private val pfd: ParcelFileDescriptor, private v
 }
 
 private class DwarfsReader(private val handle: Long, private val image: Long, override val entryCount: Int) : SourceReader {
+    override val error = null
+
     override fun nameOf(index: Int) = dwarfsPageName(image, index)
 
     override fun sizeOf(index: Int) = dwarfsPageSize(image, index)
@@ -665,11 +676,14 @@ private suspend fun openReader(source: Path, size: Long, all: Boolean = true): S
                 val image = if (all) dwarfsOpenAll(pfd.fd, cache) else dwarfsOpen(pfd.fd, cache)
                 return LocalDwarfsReader(pfd, image, dwarfsPageCount(image))
             }
-            val count = if (all) openArchiveAll(pfd.fd, length) else openArchive(pfd.fd, length, true)
-            if (count > 0 && needPassword() && Settings.archivePasswds.none(::providePassword)) {
+            val opened = if (all) openArchiveAll(pfd.fd, length) else openArchive(pfd.fd, length, true)
+            val archive = opened[0]
+            val count = opened[1].toInt()
+            if (count > 0 && needPassword(archive) && Settings.archivePasswds.none { providePassword(archive, it) }) {
+                closeArchive(archive)
                 throw IllegalStateException("The archive needs a password")
             }
-            return LocalArchiveReader(pfd, count)
+            return LocalArchiveReader(pfd, archive, count)
         } catch (e: Throwable) {
             runCatching { pfd.close() }
             throw e
@@ -687,13 +701,16 @@ private suspend fun openReader(source: Path, size: Long, all: Boolean = true): S
             val image = if (all) dwarfsOpenSmbAll(handle.value, handle.size, cache, true) else dwarfsOpenSmb(handle.value, handle.size, cache, true)
             return DwarfsReader(handle.value, image, dwarfsPageCount(image))
         }
-        val count = if (all) openArchiveSmbAll(handle.value, handle.size, true) else openArchiveSmb(handle.value, handle.size, true, true)
+        val opened = if (all) openArchiveSmbAll(handle.value, handle.size, true) else openArchiveSmb(handle.value, handle.size, true, true)
+        val archive = opened[0]
+        val count = opened[1].toInt()
         // A password the app already knows is worth trying: the reader does the
         // same, and a conversion is a read of the same archive.
-        if (count > 0 && needPassword() && Settings.archivePasswds.none(::providePassword)) {
+        if (count > 0 && needPassword(archive) && Settings.archivePasswds.none { providePassword(archive, it) }) {
+            closeArchive(archive)
             throw IllegalStateException("The archive needs a password")
         }
-        return ArchiveReader(handle.value, count)
+        return ArchiveReader(handle.value, archive, count)
     } catch (e: Throwable) {
         runCatching { SmbRepository.close(handle.value) }
         throw e
