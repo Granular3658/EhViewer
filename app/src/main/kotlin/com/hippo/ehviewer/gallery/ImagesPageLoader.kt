@@ -104,13 +104,3 @@ suspend inline fun <T> useImagesPageLoader(
         block(loader)
     }
 }
-
-/**
- * Java heap and native heap in MiB, printed with every page.
- *
- * They are separate budgets: the SMB cache lives on the native side, while
- * anything copied into a `ByteBuffer` or a `ByteArray` lands on the Java side.
- * A page read can fill either one, and `dumpsys meminfo` only shows the total
- * after the fact -- so printing both here is what tells the two apart while the
- * gallery is still readable.
- */
