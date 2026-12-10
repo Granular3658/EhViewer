@@ -123,47 +123,21 @@ class SmbProvider : ContentProvider() {
         return row
     }
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor = openSmb(uri, mode, useMemfd = false).first
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor = openSmb(uri, mode)
 
     /**
-     * Like [openFile], but wraps the descriptor in an [AssetFileDescriptor] that
-     * declares the real file length. The in-memory path knows the exact size
-     * from the SMB stat, and advertising it lets the decode layer `mmap`
-     * correctly. The pipe path leaves the length unknown (-1), which is the
-     * correct signal that it cannot be mmap'd.
+     * Like [openFile], but wrapped in an [AssetFileDescriptor].
+     *
+     * The length is always -1: everything comes from the streaming pipe, whose
+     * length is known only once it is fully read. That is also what a consumer
+     * asking for a whole file requires — `ContentResolver.openFileDescriptor`,
+     * which AndroidFileSystem uses for every SMB read, throws
+     * `FileNotFoundException("Not a whole file")` unless the descriptor it gets
+     * back declares a length < 0. Images no longer need a real length because
+     * the reader and the decode layer now take the bytes as a buffer (see
+     * `SmbRepository.readAll`), not as a descriptor to `mmap`.
      */
-    override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
-        // Images are mmap'd using the *declared* length and use the in-memory
-        // descriptor; everything else (notably .ehviewer / ComicInfo.xml
-        // metadata read while restoring SMB downloads) is consumed as a byte
-        // stream and goes through the pipe instead. Route by content type, not
-        // by caller.
-        //
-        // The split is required by the platform, not by the cache. A consumer
-        // that asks for a whole file -- ContentResolver.openFileDescriptor,
-        // which AndroidFileSystem uses for every SMB read -- throws
-        // FileNotFoundException("Not a whole file") unless the descriptor it
-        // gets back has a declared length < 0. Only the asset-file/mmap path
-        // (Coil) wants the declared length, so only that path may use the
-        // in-memory cache; every other read must keep the pipe's unknown
-        // length. Serving everything from the cache breaks restoring SMB
-        // downloads, which reads .ehviewer / ComicInfo.xml this way.
-        val useMemfd = !uri.isPipeRequest() && isSmbImagePath(location(uri).subPath)
-        val (pfd, length) = openSmb(uri, mode, useMemfd = useMemfd)
-        return AssetFileDescriptor(pfd, 0, length)
-    }
-
-    /** Extensions treated as images, and so served from the in-memory cache. */
-    private val smbImageExtensions = setOf(
-        "webp", "gif", "jpg", "jpeg", "png", "avif", "bmp",
-        "heic", "heif", "jxl", "mng", "apng", "tif", "tiff", "wbmp",
-    )
-
-    /** True for SMB paths whose content is an image and therefore consumed via mmap. */
-    private fun isSmbImagePath(subPath: String): Boolean {
-        val ext = subPath.substringAfterLast('.').lowercase()
-        return ext in smbImageExtensions
-    }
+    override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor = AssetFileDescriptor(openSmb(uri, mode), 0, -1L)
 
     /**
      * Opens a pipe with a stream slot held, giving the slot back if the pipe
@@ -181,38 +155,15 @@ class SmbProvider : ContentProvider() {
     }
 
     /**
-     * Opens an SMB location, returning the descriptor together with its declared
-     * length: the real file size for the in-memory path, or -1 for the streaming
-     * pipe (its length is only known once fully read).
+     * Opens an SMB location as a streaming pipe.
      *
-     * `useMemfd` (use the in-memory cache) is true only for the asset-file
-     * (mmap) path ([openAssetFile]), where a real, mmap-able descriptor plus a
-     * declared length is what the decode layer needs. Plain streaming reads
-     * ([openFile]) go through the pipe instead, whose length is determined by
-     * the byte stream rather than by `fstat`.
+     * There is no in-memory variant: a consumer that wants the bytes without a
+     * round trip per chunk asks the cache for them directly (see
+     * `SmbRepository.readAll`), which needs no descriptor at all.
      */
-    private fun openSmb(uri: Uri, mode: String, useMemfd: Boolean): Pair<ParcelFileDescriptor, Long> {
+    private fun openSmb(uri: Uri, mode: String): ParcelFileDescriptor {
         val location = location(uri)
         if (mode == "r" || mode == "rt") {
-            // Only the mmap/asset-file path uses the in-memory cache. Plain
-            // streaming reads go through the pipe, whose length comes from the
-            // stream rather than from `fstat`.
-            if (useMemfd) {
-                val memfd = runCatching { runBlocking { SmbRepository.openMemfd(location) } }.getOrNull()
-                if (memfd != null) {
-                    val base = ParcelFileDescriptor.adoptFd(memfd.fd)
-                    val pfd = object : ParcelFileDescriptor(base) {
-                        override fun close() {
-                            try {
-                                super.close()
-                            } finally {
-                                runCatching { SmbRepository.releaseMemfd(memfd.key) }
-                            }
-                        }
-                    }
-                    return pfd to memfd.size
-                }
-            }
             val (readSide, writeSide) = withStreamSlot { ParcelFileDescriptor.createPipe() }
             executor.execute {
                 var handle: SmbHandle? = null
@@ -245,7 +196,7 @@ class SmbProvider : ContentProvider() {
                     streamSlots.release()
                 }
             }
-            return readSide to -1L
+            return readSide
         } else if (mode.contains('w', ignoreCase = true)) {
             val (readSide, writeSide) = withStreamSlot { ParcelFileDescriptor.createPipe() }
             // Write mode: the caller writes into `writeSide`; we drain `readSide`
@@ -308,7 +259,7 @@ class SmbProvider : ContentProvider() {
                     }
                 }
             }
-            return pfd to -1L
+            return pfd
         } else {
             throw IOException("Unsupported SMB open mode: $mode")
         }

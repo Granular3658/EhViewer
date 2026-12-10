@@ -1,91 +1,91 @@
-//! In-memory (memfd) cache for SMB file contents, exposed as real mmap-able
-//! file descriptors.
+//! In-memory cache for SMB file contents, handed to the JVM as direct
+//! `ByteBuffer`s over a native allocation.
 //!
-//! A remote SMB file is fetched once into a `memfd_create(2)` region (RAM, no
-//! disk) and handed to Android as a file descriptor. Because that fd is a
-//! genuine file descriptor, the decode layer can `mmap` it exactly like a local
-//! file: no one-shot pipe (which cannot be mmap'd), and no per-image direct
-//! buffer copied into the heap (which is what used to OOM while browsing).
+//! A remote SMB file is fetched once into a `malloc`'d region and wrapped with
+//! `NewDirectByteBuffer`, so the decode layer reads the bytes with no copy and
+//! no file descriptor anywhere in the path. This used to be a `memfd_create(2)`
+//! region, because the content provider could only offer a descriptor and the
+//! animated-WebP decoder needed something `mmap`-able. Now the reader asks for
+//! the bytes directly, and the provider streams images through a pipe, so
+//! nothing on either path needs a descriptor -- which is what lets the whole
+//! memfd apparatus go:
 //!
-//! Why memfd and not ashmem: an ashmem fd's driver never fills `i_size`, so
-//! `fstat` reports 0 and `FileChannel.map()` refuses to size the mapping. A
-//! memfd is a real anonymous file — `ftruncate` sets the size, so `fstat`
-//! reports the true length. memfd is also where Android itself is heading:
-//! ashmem was removed from the Linux staging tree in 5.18, and Android 17
-//! requires launching devices to support the `memfd_file` SELinux class.
-//! Verified on both test devices (kernel 4.4 and 4.19) that `untrusted_app` may
-//! call `memfd_create` and that the resulting fd reports the correct size.
+//! * no `ftruncate`, and so no need for a size `fstat` can report;
+//! * no seals, and so no 4.4 fallback for `F_SEAL_FUTURE_WRITE`;
+//! * no `open("/proc/self/fd/N")` versus `dup` choice, since no descriptor is
+//!   handed out and no file position is shared;
+//! * no SIGBUS guard, because a private allocation is never truncated
+//!   underneath its readers.
 //!
-//! Regions are reference-counted. Every consumer that maps one bumps `pins`;
-//! only regions with `pins == 0` may be evicted. That guarantees a
-//! region libwebp is still decoding lazily from is never reclaimed underneath
-//! it — the consumer releases it (which drops `pins`) only after it has called
-//! `dispose()` and closed the descriptor.
+//! The allocation address is stable for the region's whole life: it is one
+//! `malloc` block, so moving the [`Region`] around a `HashMap` never moves the
+//! bytes a consumer is reading.
+//!
+//! Regions are reference-counted. Every consumer that takes one bumps `pins`;
+//! only regions with `pins == 0` may be evicted. That guarantees a region
+//! libwebp is still decoding lazily from is never freed underneath it -- the
+//! consumer releases it (which drops `pins`) only after it has called
+//! `dispose()`.
 
 #![cfg(feature = "android-26")]
 
 use crate::smb::{self, Target};
 use anyhow::{Result, anyhow, ensure};
-use libc::{MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::io::Error;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// (host, port, share, sub, user, domain, pass, size) — `size` is part of the
 /// key so a changed file is re-fetched rather than served stale.
 type Key = (String, u16, String, String, String, String, String, u64);
 
-/// `F_SEAL_FUTURE_WRITE` is not in libc; added in Linux 5.1 and backported to
-/// most Android kernels, but absent on the 4.4 test device.
-const F_SEAL_FUTURE_WRITE: libc::c_int = 0x0010;
-
-/// A `memfd_create(2)` region: an anonymous, RAM-backed file with a real size.
-struct Memfd {
-    fd: OwnedFd,
+/// One file's bytes, in a single private allocation.
+struct Region {
+    ptr: NonNull<u8>,
+    len: usize,
 }
 
-impl Memfd {
-    fn create(size: u64) -> Result<Self> {
-        // SAFETY: plain syscall; `name` is a valid NUL-terminated C string.
-        let raw = unsafe { libc::syscall(libc::SYS_memfd_create, c"ehviewer-smb-cache".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
-        if raw < 0 {
-            return Err(anyhow!("memfd_create failed: {}", Error::last_os_error()));
-        }
-        // SAFETY: memfd_create returned a fresh fd that we now own.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) };
-        // SAFETY: ftruncate on an fd we own. This is what makes fstat (and thus
-        // FileChannel.map) see the real length.
-        let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) };
-        if rc != 0 {
-            return Err(anyhow!("ftruncate memfd failed: {}", Error::last_os_error()));
-        }
-        Ok(Self { fd })
+impl Region {
+    fn alloc(len: usize) -> Result<Self> {
+        // SAFETY: plain calloc; a null return is handled below. Zeroing is what
+        // the memfd's `ftruncate` used to give us: a file that turns out shorter
+        // than its stat reported then leaves zeros past the bytes read, not
+        // whatever the allocator had there.
+        let ptr = unsafe { libc::calloc(1, len) } as *mut u8;
+        let ptr = NonNull::new(ptr).ok_or_else(|| anyhow!("cannot allocate {len} bytes for the SMB cache"))?;
+        Ok(Self { ptr, len })
     }
 
-    /// Best-effort read-only downgrade. Sealing is an optimisation, never a
-    /// correctness requirement (we are the only writer and we never resize), so
-    /// a failure is not fatal: kernel 4.4 has no `F_SEAL_FUTURE_WRITE` (EINVAL),
-    /// in which case we fall back to blocking resize only (SIGBUS guard), which
-    /// every kernel >= 3.17 supports.
-    fn seal_read_only(&self) {
-        let fd = self.fd.as_raw_fd();
-        // SAFETY: fcntl on an fd we own.
-        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, F_SEAL_FUTURE_WRITE) } == 0 {
-            return;
-        }
-        // SAFETY: as above.
-        unsafe {
-            libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW);
-        }
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` is a live allocation of `len` bytes that this region
+        // owns exclusively, and `&mut self` makes the borrow exclusive.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+}
+
+// SAFETY: a region's bytes are written exactly once, in `read_all`, before the
+// region is inserted into the cache; nothing writes them again. Afterwards they
+// are only read, by consumers that hold a pin, and freed only once no pin
+// remains. What crosses the thread boundary is the allocation, not any state
+// tied to the thread that filled it, so sharing it is as safe as the allocation
+// itself.
+unsafe impl Send for Region {}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `libc::malloc` and is freed exactly once here.
+        unsafe { libc::free(self.ptr.as_ptr() as *mut libc::c_void) };
     }
 }
 
 struct Entry {
     key: Key,
-    mem: Memfd,
+    region: Region,
     size: u64,
     pins: u32,
     /// Second-chance bit, set when the region is read (a cache hit) or when a
@@ -100,8 +100,8 @@ struct Entry {
 /// Keyed by file identity -- target plus size -- rather than by handle, so
 /// closing and reopening the same archive keeps hitting it. Nothing holds a
 /// window across a call: it is only ever copied out under the cache lock, never
-/// handed out as a descriptor, so windows carry no pin count, unlike the memfd
-/// regions.
+/// handed out as a descriptor, so windows carry no pin count, unlike the
+/// whole-file regions.
 struct Window {
     key: Key,
     index: u64,
@@ -176,7 +176,7 @@ fn evict() {
     let cap = MAX_BYTES.load(Ordering::Relaxed);
     let mut guard = cache().lock().unwrap();
     while guard.total > cap {
-        // A window is always evictable; a memfd region only once nothing maps it.
+        // A window is always evictable; a region only once no consumer holds it.
         let victim = guard.lru.iter().copied().find(|&id| guard.by_id.get(&id).is_some_and(|e| e.pins == 0) || guard.window_by_id.contains_key(&id));
         // Nothing is evictable, so the cap cannot be met -- give up rather than
         // spin. That makes the cap a *soft* limit: `total` is allowed to exceed
@@ -209,7 +209,7 @@ fn evict() {
         if let Some(entry) = guard.by_id.remove(&id) {
             guard.by_key.remove(&entry.key);
             guard.total = guard.total.saturating_sub(entry.size);
-            drop(entry); // closes the memfd
+            drop(entry); // frees the region
         } else if let Some(window) = guard.window_by_id.remove(&id) {
             guard.windows.remove(&(window.key, window.index));
             guard.total = guard.total.saturating_sub(window.bytes.len() as u64);
@@ -233,7 +233,7 @@ const WINDOW: u64 = 512 * 1024;
 /// The archive reader walks a file by seeking, and every seek used to throw away
 /// the single window the C side kept, so returning to an area cost a fresh round
 /// trip. Windows live in the same cache, under the same cap and the same
-/// eviction, as the whole-file memfd regions, so an archive pass and a gallery
+/// eviction, as the whole-file regions, so an archive pass and a gallery
 /// of images cannot each claim the whole budget.
 pub fn read_window(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
     if len == 0 {
@@ -319,110 +319,36 @@ pub fn forget_handle(handle: u64) {
     cache().lock().unwrap().sizes.remove(&handle);
 }
 
-/// Drop everything: every memfd region, every window, every remembered size.
+/// Drop everything: every region, every window, every remembered size.
 ///
 /// The user can ask for this as a gallery closes, which is what the bitmap cache
-/// does. It is also the only way to get this memory back without spending swap:
-/// the regions are tmpfs, so the kernel can only reclaim them by writing them to
-/// swap -- and already-compressed image data does not compress again there, so
-/// that frees almost nothing while costing CPU.
+/// does. Nothing else reclaims these bytes: a region is a private allocation the
+/// kernel can only take back by swapping it out, and already-compressed image
+/// data does not compress again there -- so that frees almost nothing while
+/// costing CPU.
 pub fn clear() {
     let mut guard = cache().lock().unwrap();
-    guard.by_id.clear();
-    guard.by_key.clear();
-    guard.windows.clear();
-    guard.window_by_id.clear();
-    guard.sizes.clear();
-    guard.lru.clear();
-    guard.total = 0;
+    let Cache { by_id, by_key, windows, window_by_id, sizes, lru, total } = &mut *guard;
+    // A pinned region is still being read from. A memfd survived this because
+    // the kernel keeps the inode alive while any descriptor refers to it, but a
+    // private allocation goes the moment it is freed -- so dropping it here
+    // would free the bytes under a decoder. Pinned regions stay, and go when
+    // their consumer releases them.
+    by_id.retain(|_, entry| entry.pins > 0);
+    by_key.retain(|_, id| by_id.contains_key(id));
+    // A window is an `Arc<[u8]>`, so a reader that already copied one out holds
+    // its own reference and these are safe to drop.
+    windows.clear();
+    window_by_id.clear();
+    sizes.clear();
+    lru.retain(|id| by_id.contains_key(id));
+    *total = by_id.values().map(|entry| entry.size).sum();
 }
 
-/// Whether `/proc/self/fd/N` may be reopened on this device.
-///
-/// The `open` hook checks the memfd's label -- `appdomain_tmpfs` -- against the
-/// app domain, and no AOSP policy grants `open` on that type to an app: the only
-/// domain that has it is `shell`, for `fexecve`. So the answer is a property of
-/// the device, not of the file, and it is probed once. Retrying per file pays a
-/// failed syscall and a kernel audit record for every image opened, which also
-/// floods the audit log.
-static REOPEN: AtomicU8 = AtomicU8::new(REOPEN_UNKNOWN);
-const REOPEN_UNKNOWN: u8 = 0;
-const REOPEN_YES: u8 = 1;
-const REOPEN_NO: u8 = 2;
-
-/// Hand a consumer its own descriptor for a cached region.
-///
-/// Deliberately NOT `dup(2)` when it can be helped: `dup` shares the *file
-/// position* with the cached descriptor, and the consumers are not
-/// position-independent. Android only made
-/// `AssetFileDescriptor.AutoCloseInputStream` read with `pread` in 15; on
-/// Android 11-14 it reads with `read(2)`, which uses that shared position. With
-/// every consumer sharing one position, the first decode advances it past the
-/// header and each later decode of the same file reads from the wrong offset --
-/// which is what made the animated-WebP pre-check see garbage on the Android 11
-/// test device. (The mmap re-check hid it, because mmap ignores the position.)
-///
-/// Opening `/proc/self/fd/N` creates a fresh open file description, so every
-/// consumer starts at offset 0 with a position of its own. `O_RDONLY` also makes
-/// the descriptor read-only, which the seals cannot guarantee on kernels without
-/// `F_SEAL_FUTURE_WRITE` (Linux 4.4 returns EINVAL for it). It is a privilege
-/// though, and most devices do not grant it -- see [REOPEN].
-fn open_for_consumer(mem: &Memfd) -> Result<i32> {
-    if REOPEN.load(Ordering::Relaxed) != REOPEN_NO {
-        match reopen(mem) {
-            Ok(fd) => {
-                REOPEN.store(REOPEN_YES, Ordering::Relaxed);
-                return Ok(fd);
-            }
-            Err(e) => {
-                if REOPEN.swap(REOPEN_NO, Ordering::Relaxed) != REOPEN_NO {
-                    log::warn!(
-                        target: "memfd",
-                        "cannot reopen /proc/self/fd on this device, using dup+rewind from now on: {e:#}"
-                    );
-                }
-            }
-        }
-    }
-    dup_rewind(mem)
-}
-
-/// `dup` + rewind, the fallback when `/proc/self/fd` may not be reopened.
-///
-/// Not race-free -- a concurrent consumer can move the shared position between
-/// the rewind and its read -- but still better than refusing to serve the file,
-/// because the caller would drop to the pipe, which cannot be mmap'd, and the
-/// animated-WebP decoder needs a real mmap-able descriptor. It also matches what
-/// the platform's own static decoder does before reading.
-fn dup_rewind(mem: &Memfd) -> Result<i32> {
-    // SAFETY: memfd fds are regular file descriptors and can be dup'd.
-    let fd = unsafe { libc::dup(mem.fd.as_raw_fd()) };
-    if fd < 0 {
-        return Err(anyhow!("dup memfd failed: {}", std::io::Error::last_os_error()));
-    }
-    // SAFETY: plain lseek on an fd we own.
-    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
-    Ok(fd)
-}
-
-/// Reopen a cached region through `/proc/self/fd`, yielding a new open file
-/// description: its own file position, and read-only.
-fn reopen(mem: &Memfd) -> Result<i32> {
-    let path = CString::new(format!("/proc/self/fd/{}", mem.fd.as_raw_fd()))?;
-    // SAFETY: `path` is a valid NUL-terminated C string; `open` takes no mode
-    // argument without O_CREAT.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(anyhow!("open {} failed: {}", path.to_string_lossy(), std::io::Error::last_os_error()));
-    }
-    Ok(fd)
-}
-
-/// Fetch a remote file into an in-memory region and return a consumer-owned fd
-/// plus a cache key. On any failure returns `Err`, and the caller falls back to
-/// the streaming pipe path. The fd must be freed by the caller (it owns it); the
-/// backing region lives on in the cache until `release_memfd` is called.
-pub fn open_memfd(target: &Target) -> Result<(i32, u64, u64)> {
+/// Fetch a remote file into an in-memory region and return a pointer to its
+/// bytes plus a cache key. The caller reads `size` bytes from `ptr`; the region
+/// lives on in the cache until `release` is called with the key.
+pub fn read_all(target: &Target) -> Result<(*const u8, u64, u64)> {
     let stat = smb::stat(target)?;
     ensure!(!stat.is_directory, "refusing to cache a directory");
     let size = stat.size;
@@ -433,32 +359,20 @@ pub fn open_memfd(target: &Target) -> Result<(i32, u64, u64)> {
     {
         let mut guard = cache().lock().unwrap();
         if let Some(&id) = guard.by_key.get(&key) {
-            let entry = guard.by_id.get(&id).ok_or_else(|| anyhow!("lost cache entry"))?;
-            // Open before pinning. A failed `open`/`dup` returns from here, and
-            // the caller never learns the id -- so a pin taken first could never
-            // be released and the region would stay unevictable for the life of
-            // the process.
-            let fd = open_for_consumer(&entry.mem)?;
+            let ptr = guard.by_id.get(&id).map(|e| e.region.as_ptr()).ok_or_else(|| anyhow!("lost cache entry"))?;
             if let Some(entry) = guard.by_id.get_mut(&id) {
                 entry.pins += 1;
             }
             touch(&mut guard, id);
-            return Ok((fd, size, id));
+            return Ok((ptr, size, id));
         }
     }
 
-    // Slow path: pull the whole file into a fresh memfd region.
+    // Slow path: pull the whole file into a fresh region.
     let (handle, _) = smb::open(target)?;
-    let fetched = (|| -> Result<Memfd> {
-        let mem = Memfd::create(size)?;
-        let fd = mem.fd.as_raw_fd();
-        // SAFETY: a fresh memfd of `size` bytes, mapped read/write so we can
-        // copy the file into it, then downgraded to read-only.
-        let ptr = unsafe { mmap(std::ptr::null_mut(), size as libc::size_t, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
-        if ptr == libc::MAP_FAILED {
-            return Err(anyhow!("mmap memfd region failed"));
-        }
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size as usize) };
+    let fetched = (|| -> Result<Region> {
+        let mut region = Region::alloc(size as usize)?;
+        let slice = region.as_slice_mut();
         let mut offset: u64 = 0;
         let chunk = 1024 * 1024u64;
         while offset < size {
@@ -466,8 +380,8 @@ pub fn open_memfd(target: &Target) -> Result<(i32, u64, u64)> {
             // A single SMB read can fail transiently (timeout / network blip),
             // especially for large files read in many chunks. Retry a few times
             // before giving up: without this, one transient failure aborts the
-            // whole in-memory path and the file drops back to the non-mmap pipe,
-            // which the animated decoder cannot mmap.
+            // whole in-memory path and the file drops back to the streaming
+            // pipe, which costs a round trip per chunk.
             let mut last_err = None;
             let mut bytes = None;
             for _ in 0..3 {
@@ -489,20 +403,18 @@ pub fn open_memfd(target: &Target) -> Result<(i32, u64, u64)> {
             slice[offset as usize..offset as usize + bytes.len()].copy_from_slice(&bytes);
             offset += bytes.len() as u64;
         }
-        unsafe { munmap(ptr, size as libc::size_t) };
-        mem.seal_read_only();
-        Ok(mem)
+        Ok(region)
     })();
     // The remote handle must be closed regardless of success or failure.
     let _ = smb::close(handle);
-    let mem = fetched?;
+    let region = fetched?;
 
     let mut guard = cache().lock().unwrap();
     let id = if let Some(&id) = guard.by_key.get(&key) {
         id
     } else {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        guard.by_id.insert(id, Entry { key: key.clone(), mem, size, pins: 0, accessed: false });
+        guard.by_id.insert(id, Entry { key: key.clone(), region, size, pins: 0, accessed: false });
         guard.by_key.insert(key.clone(), id);
         guard.lru.push(id);
         guard.total = guard.total.saturating_add(size);
@@ -513,33 +425,20 @@ pub fn open_memfd(target: &Target) -> Result<(i32, u64, u64)> {
     if let Some(entry) = guard.by_id.get_mut(&id) {
         entry.pins += 1;
     }
+    let ptr = guard.by_id.get(&id).map(|e| e.region.as_ptr()).ok_or_else(|| anyhow!("lost cache entry"))?;
     touch(&mut guard, id);
     drop(guard);
 
     evict();
 
-    let opened = {
-        let guard = cache().lock().unwrap();
-        match guard.by_id.get(&id) {
-            Some(entry) => open_for_consumer(&entry.mem),
-            None => Err(anyhow!("lost cache entry")),
-        }
-    };
-    match opened {
-        Ok(fd) => Ok((fd, size, id)),
-        // The pin above is only there to keep `evict` off the region while it is
-        // opened. A failed open has to give it back, or nothing can: the caller
-        // never learns the id, so it can never call `release_memfd`.
-        Err(error) => {
-            release_memfd(id);
-            Err(error)
-        }
-    }
+    // The pointer stays valid: the pin taken above keeps `evict` off this
+    // region, and a region's address never changes while it is alive.
+    Ok((ptr, size, id))
 }
 
 /// Drop a consumer's reference to a cached region. Only once `pins` returns to
 /// 0 does the region become eligible for eviction.
-pub fn release_memfd(id: u64) {
+pub fn release(id: u64) {
     let mut guard = cache().lock().unwrap();
     if let Some(entry) = guard.by_id.get_mut(&id) {
         entry.pins = entry.pins.saturating_sub(1);

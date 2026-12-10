@@ -11,8 +11,6 @@ import coil3.decode.ImageSource
 import coil3.fetch.SourceFetchResult
 import coil3.gif.isAnimatedWebP
 import coil3.request.Options
-import com.hippo.ehviewer.jni.smbMmapReadOnly
-import com.hippo.ehviewer.jni.smbMunmap
 import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -73,29 +71,11 @@ private fun ImageSource.toByteBufferOrNull(): Pair<ByteBuffer, (() -> Unit)?>? {
         }
     }
     return when (val metadata = metadata) {
-        // Local files are mmap'd zero-copy via FileChannel. SMB-served files
-        // arrive as an in-memory memfd the provider advertises a real length
-        // for; map it natively (see smbMmapReadOnly) — zero copy, the buffer's
-        // backing is the memfd itself, never the JVM heap. FileChannel.map() is
-        // not usable here because the only FileChannel over the provider's
-        // AssetFileDescriptor comes from createInputStream(), whose stream closes
-        // the provider's PFD. The provider advertises -1 for the pipe fallback,
-        // which we reject so the caller can fall back.
-        is ContentMetadata -> {
-            val afd = metadata.assetFileDescriptor
-            if (afd.length > 0) {
-                val fd = afd.parcelFileDescriptor?.fd ?: -1
-                if (fd < 0) throw IOException("cannot mmap memfd: missing fd")
-                val buffer = smbMmapReadOnly(fd, afd.length)
-                    ?: throw IOException("cannot mmap memfd fd=$fd size=${afd.length}")
-                buffer to { smbMunmap(buffer) }
-            } else {
-                // Pipe / unknown-length source: cannot be mmap'd natively and we
-                // don't have a declared size, so let Coil fall back to another
-                // decoder rather than crash on a zero-length mapping.
-                null
-            }
-        }
+        // A descriptor-backed source, mapped through the stream's channel. The
+        // SMB reader no longer takes this path -- it hands over the bytes as a
+        // `ByteBufferMetadata` (see `EhPageLoader.openSource`) -- but any other
+        // content provider still can.
+        is ContentMetadata -> metadata.assetFileDescriptor.createInputStream().mapReadOnly() to null
         is ByteBufferMetadata -> {
             metadata.byteBuffer to null
         }
@@ -112,9 +92,8 @@ private fun FileInputStream.mapReadOnly(): ByteBuffer {
 
 /**
  * Detect an animated (extended) WebP directly from the backing bytes, without
- * going through an fd-backed okio Source. The ByteBuffer is sized from the
- * explicit length the SMB provider advertised, so it is always complete, and
- * mmap ignores the file position — unlike the fd-backed stream, which used to
+ * going through an fd-backed okio Source. The ByteBuffer always holds the whole
+ * file, and mmap ignores the file position — unlike the fd-backed stream, which used to
  * read from the wrong offset once the cached descriptor's position had been
  * advanced (see the factory above).
  *

@@ -5,6 +5,8 @@
 > 缓存后端最初是 ashmem，后来迁到 **memfd**（依据见 §2 的设备探测、结论见 §3）。本文记录 memfd 版本的设计，并说明 ashmem 时代若干结论（尤其是"ashmem 的 `fstat` 恒为 0 是根因"）为何被修正。
 >
 > ⚠️ **分支说明**：早期 ashmem 方案的完整历史已归档为 `archive/fix/smb-ashmem-cache`（11 个有序提交），更早的原始历史在 `archive/fix-smb-ashmem-raw`。现行方案是 `feat/smb-memfd`（基于 `main`，不依赖归档分支）。
+>
+> 🔬 **实验分支 `exp/smb-direct-buffer` 已删除 memfd**：阅读页不再经 provider，直接取缓存区域的 `ByteBuffer`；缩略图等其余读取统一走 pipe。于是本文 §4 中"描述符交接"（§4「为什么用 `open` 而不是 `dup`」）、seals、`ftruncate`/`fstat` 全部作废——缓存介质从 memfd 换成一块 `calloc` 的私有内存，生命周期只由 `pins` 决定。本文其余部分（有界 LRU、CLOCK 二次机会、窗口缓存、`pins` 与回收的关系）仍然有效。
 
 ---
 

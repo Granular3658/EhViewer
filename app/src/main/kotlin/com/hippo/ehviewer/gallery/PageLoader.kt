@@ -217,5 +217,5 @@ abstract class PageLoader(val scope: CoroutineScope, val info: GalleryInfo?, sta
         }
     }
 
-    abstract fun openSource(index: Int): ImageSource
+    abstract suspend fun openSource(index: Int): ImageSource
 }

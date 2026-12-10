@@ -155,11 +155,11 @@ external fun smbRename(
 external fun smbInvalidate()
 
 /**
- * Returns `[fd, size, key]` for an in-memory (memfd) cache of the file, or
- * `[-1, 0, 0]` if unsupported. The descriptor must be released with
- * [smbReleaseMemfd] once consumed.
+ * Returns `[ptr, size, key]` for an in-memory cache of the file, or
+ * `[-1, 0, 0]` on failure. The caller reads `size` bytes at `ptr` and must call
+ * [smbRelease] once done.
  */
-external fun smbOpenMemfd(
+external fun smbReadAll(
     host: String,
     port: Int,
     share: String,
@@ -169,26 +169,20 @@ external fun smbOpenMemfd(
     domain: String,
 ): LongArray
 
-/** Release a reference obtained from [smbOpenMemfd]. */
-external fun smbReleaseMemfd(key: Long)
+/** Release a reference obtained from [smbReadAll]. */
+external fun smbRelease(key: Long)
 
 /**
- * Maps the SMB provider's descriptor into a direct [java.nio.ByteBuffer] of
- * exactly [size], with no copy: the buffer's backing is the in-memory region
- * itself, never the JVM heap.
+ * Wraps the in-memory region at [ptr] in a direct [java.nio.ByteBuffer] of
+ * exactly [size], with no copy: the buffer's backing is the region itself, never
+ * the JVM heap.
  *
- * The provider serves a memfd, whose `fstat` is accurate — but we still map
- * natively rather than via `FileChannel.map`, because the only `FileChannel`
- * available over an [android.content.res.AssetFileDescriptor] comes from
- * `createInputStream()`, whose stream owns and closes the provider's
- * `ParcelFileDescriptor`. Mapping natively also gives an explicit unmap on
- * dispose. Returns null if the mapping fails.
+ * The region is a private allocation whose address does not move, so the buffer
+ * needs no unmap and no cleaner — the pin taken by [smbReadAll] is its whole
+ * lifetime, and [smbRelease] ends it. Returns null if the wrap fails.
  */
-external fun smbMmapReadOnly(fd: Int, size: Long): java.nio.ByteBuffer?
+external fun smbDirectBuffer(ptr: Long, size: Long): java.nio.ByteBuffer?
 
-/** Releases a mapping created by [smbMmapReadOnly]. */
-external fun smbMunmap(buffer: java.nio.ByteBuffer)
-
-/** Configure the SMB in-memory (memfd) cache cap, in MiB. */
+/** Configure the SMB in-memory cache cap, in MiB. */
 external fun smbSetCacheLimitMb(mb: Int)
 external fun smbClearCache()

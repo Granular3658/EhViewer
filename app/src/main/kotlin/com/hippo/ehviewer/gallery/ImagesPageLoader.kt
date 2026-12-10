@@ -70,8 +70,21 @@ suspend inline fun <T> useImagesPageLoader(
 
                 override fun save(index: Int, file: Path) = false
 
-                override fun openSource(index: Int): ImageSource {
+                override suspend fun openSource(index: Int): ImageSource {
                     val path = paths[index]
+                    // A share cannot be handed to Coil as a path: the path
+                    // resolves through the provider, which can only offer a
+                    // descriptor. Read the bytes into the cache instead and hand
+                    // over a buffer over them, the way the archive and DwarFS
+                    // loaders do.
+                    com.hippo.ehviewer.smb.SmbLocation.parseAny(path)?.let { location ->
+                        val handle = com.hippo.ehviewer.smb.SmbRepository.readAllIntoCache(location)
+                        if (handle != null) {
+                            return com.hippo.ehviewer.image.byteBufferSource(handle.buffer) {
+                                com.hippo.ehviewer.smb.SmbRepository.release(handle.key)
+                            }
+                        }
+                    }
                     return object : PathSource {
                         override val source = path
                         override val type by lazy { path.name.substringAfterLast('.', "") }
@@ -91,3 +104,13 @@ suspend inline fun <T> useImagesPageLoader(
         block(loader)
     }
 }
+
+/**
+ * Java heap and native heap in MiB, printed with every page.
+ *
+ * They are separate budgets: the SMB cache lives on the native side, while
+ * anything copied into a `ByteBuffer` or a `ByteArray` lands on the Java side.
+ * A page read can fill either one, and `dumpsys meminfo` only shows the total
+ * after the fact -- so printing both here is what tells the two apart while the
+ * gallery is still readable.
+ */

@@ -118,7 +118,7 @@ suspend inline fun <T> useDwarfsPageLoader(
                     false
                 }
 
-                override fun openSource(index: Int): ImageSource {
+                override suspend fun openSource(index: Int): ImageSource {
                     val buffer = dwarfsReadPage(handle, index)
                     check(buffer.isDirect)
                     return byteBufferSource(buffer) { dwarfsReleaseByteBuffer(buffer) }

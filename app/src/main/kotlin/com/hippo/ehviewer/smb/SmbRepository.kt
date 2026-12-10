@@ -5,13 +5,14 @@ import com.hippo.ehviewer.jni.smbClearCache
 import com.hippo.ehviewer.jni.smbClose
 import com.hippo.ehviewer.jni.smbCreate
 import com.hippo.ehviewer.jni.smbDelete
+import com.hippo.ehviewer.jni.smbDirectBuffer
 import com.hippo.ehviewer.jni.smbInvalidate
 import com.hippo.ehviewer.jni.smbList
 import com.hippo.ehviewer.jni.smbMkdir
 import com.hippo.ehviewer.jni.smbOpen
-import com.hippo.ehviewer.jni.smbOpenMemfd
 import com.hippo.ehviewer.jni.smbRead
-import com.hippo.ehviewer.jni.smbReleaseMemfd
+import com.hippo.ehviewer.jni.smbReadAll
+import com.hippo.ehviewer.jni.smbRelease
 import com.hippo.ehviewer.jni.smbRename
 import com.hippo.ehviewer.jni.smbSetCacheLimitMb
 import com.hippo.ehviewer.jni.smbShares
@@ -263,15 +264,15 @@ object SmbRepository {
     }
 
     /**
-     * Open a remote file through the in-memory (memfd) cache, returning a real
-     * file descriptor that the decode layer can `mmap` like a local file. Returns
-     * `null` when the platform/build does not support it, so the caller can fall
-     * back to the streaming pipe. The returned [SmbMemfdHandle.key] must be
-     * passed to [releaseMemfd] once the descriptor is consumed.
+     * Read a whole remote file into the in-memory cache, returning a direct
+     * buffer over its bytes and the pin key that keeps them alive. Returns `null`
+     * on failure, so the caller can fall back to the streaming pipe. The
+     * [SmbBufferHandle.key] must be passed to [release] once the buffer is no
+     * longer read from.
      */
-    suspend fun openMemfd(location: SmbLocation): SmbMemfdHandle? = withContext(Dispatchers.IO) {
+    suspend fun readAllIntoCache(location: SmbLocation): SmbBufferHandle? = withContext(Dispatchers.IO) {
         withTarget(location) { credentials ->
-            val raw = smbOpenMemfd(
+            val raw = smbReadAll(
                 location.host,
                 location.port,
                 location.share,
@@ -280,14 +281,27 @@ object SmbRepository {
                 credentials.password,
                 credentials.domain,
             )
-            if (raw.size >= 3 && raw[0] >= 0) SmbMemfdHandle(raw[0].toInt(), raw[1], raw[2]) else null
+            // A failed read reports ptr = 0, which no valid address ever is.
+            if (raw.size >= 3 && raw[0] != 0L) {
+                val buffer = smbDirectBuffer(raw[0], raw[1])
+                if (buffer == null) {
+                    // The pin is taken before the buffer exists, and nothing else
+                    // knows this key yet -- so it has to be given back here or the
+                    // region stays unevictable for the life of the process.
+                    release(raw[2])
+                    return@withTarget null
+                }
+                SmbBufferHandle(buffer, raw[1], raw[2])
+            } else {
+                null
+            }
         }
     }
 
-    /** Release a reference obtained from [openMemfd]. */
-    fun releaseMemfd(key: Long) = smbReleaseMemfd(key)
+    /** Release a reference obtained from [readAllIntoCache]. */
+    fun release(key: Long) = smbRelease(key)
 
-    /** Configure the SMB in-memory (memfd) cache cap, in MiB. */
+    /** Configure the SMB in-memory cache cap, in MiB. */
     fun setCacheLimitMb(mb: Int) = smbSetCacheLimitMb(mb)
 
     /** Drop everything the SMB cache is holding. */
@@ -472,6 +486,6 @@ private fun compareNatural(a: String, b: String): Int {
 
 data class SmbHandle(val value: Long, val size: Long)
 
-data class SmbMemfdHandle(val fd: Int, val size: Long, val key: Long)
+data class SmbBufferHandle(val buffer: ByteBuffer, val size: Long, val key: Long)
 
 data class SmbWriteHandle(val value: Long)
