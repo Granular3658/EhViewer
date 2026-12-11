@@ -63,6 +63,7 @@ import com.ehviewer.core.i18n.R
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.foldLegacyDownloadLocation
 import com.hippo.ehviewer.download.invalidateDownloadLocationCache
 import com.hippo.ehviewer.gallery.lastPageByDirectory
 import com.hippo.ehviewer.smb.SmbAuthRequired
@@ -738,7 +739,10 @@ fun AnimatedVisibilityScope.LocalNetworkScreen(navigator: DestinationsNavigator)
                 if (uriStr in Settings.downloadLocations.value) {
                     launchSnackbar(alreadyAdded)
                 } else {
-                    Settings.downloadLocations.value = Settings.downloadLocations.value + uriStr
+                    // The first location added on a fresh install takes the private
+                    // directory out of the list unless it is folded in first, and
+                    // that directory is where the downloads already made live.
+                    Settings.downloadLocations.value = foldLegacyDownloadLocation() + uriStr
                     Settings.smbLocations.value = Settings.smbLocations.value + uriStr
                     invalidateDownloadLocationCache()
                     savingLocation = null

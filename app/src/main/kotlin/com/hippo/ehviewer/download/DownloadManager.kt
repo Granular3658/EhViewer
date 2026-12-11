@@ -1296,6 +1296,38 @@ private val locationPathCache = ConcurrentHashMap<Set<String>, List<Path>>()
 private val downloadDirCache = ConcurrentHashMap<String, Path>()
 
 /**
+ * Puts the legacy single location into the configured set, before the first one
+ * is added, and returns the set to build on.
+ *
+ * A fresh install has no configured location: the downloader writes to its own
+ * directory, and the settings list shows that as a row of its own because it is
+ * not part of the set. Adding the first location replaces the list with the
+ * configured ones -- and, since only configured locations are searched, the
+ * place every download so far lives goes with the row. So the legacy one joins
+ * the set first and stays the default; a location added after that is just
+ * another place to save to, and becomes the default when it is asked to.
+ *
+ * The set is returned because the preferences are DataStore-backed: a read right
+ * after a write still sees the snapshot from before it, so a caller that folded
+ * and then read `downloadLocations` again would get the empty set back and write
+ * over the fold. Every path that adds a location takes the set from here.
+ */
+fun foldLegacyDownloadLocation(): Set<String> {
+    val current = Settings.downloadLocations.value
+    if (current.isNotEmpty()) return current
+    // The form the settings screen shows, which is the one everything else
+    // compares: `downloadLocation` is the path, not its `file://` URI.
+    val legacy = downloadLocation.toString()
+    if (legacy.isEmpty()) return current
+    val folded = setOf(legacy)
+    Settings.downloadLocations.value = folded
+    if (Settings.defaultDownloadLocationUri.value == null) {
+        Settings.defaultDownloadLocationUri.value = legacy
+    }
+    return folded
+}
+
+/**
  * Must be called whenever the configured locations change or a download
  * directory is created/removed, as both invalidate the cached resolutions.
  */

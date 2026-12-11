@@ -68,6 +68,7 @@ import com.hippo.ehviewer.download.THUMB_FILENAMES
 import com.hippo.ehviewer.download.allDownloadLocations
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.download.downloadLocation
+import com.hippo.ehviewer.download.foldLegacyDownloadLocation
 import com.hippo.ehviewer.download.invalidateDownloadLocationCache
 import com.hippo.ehviewer.download.probeNames
 import com.hippo.ehviewer.smb.SmbCredentialStore
@@ -149,21 +150,6 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
             val alreadyAddedLabel = stringResource(id = R.string.settings_download_location_already_added)
             val cannotRemoveDefaultLabel = stringResource(id = R.string.settings_download_cannot_remove_default)
 
-            // A fresh install has no configured location: the downloader writes to
-            // its own directory and the list shows that as a row of its own. Adding
-            // the first location would drop that row -- and with it the place every
-            // download made so far lives, since only configured locations are
-            // looked in -- so it is folded into the set first, and marked as the
-            // default. A location added afterwards is just another place to save
-            // to; it becomes the default when it is asked to, not by arriving.
-            fun foldLegacyLocation() {
-                if (legacyUriStr.isEmpty() || Settings.downloadLocations.value.isNotEmpty()) return
-                Settings.downloadLocations.value = setOf(legacyUriStr)
-                if (Settings.defaultDownloadLocationUri.value == null) {
-                    Settings.defaultDownloadLocationUri.value = legacyUriStr
-                }
-            }
-
             suspend fun onLocationPicked(treeUri: Uri, replaceUriStr: String?) {
                 contextOf<Context>().contentResolver.runCatching {
                     // Only take the new permission. Releasing the existing ones here would
@@ -174,8 +160,9 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                     val path = docUri.toOkioPath()
                     check(path.isDirectory) { "$path is not a directory" }
                     keepNoMediaFileStatus(path)
-                    foldLegacyLocation()
-                    val current = Settings.downloadLocations.value
+                    // The fold returns the set to build on: reading it back here
+                    // would return the snapshot from before the write.
+                    val current = foldLegacyDownloadLocation()
                     // Different tree URIs can resolve to the same directory
                     if (current.any { it != replaceUriStr && runCatching { Uri.parse(it).toOkioPath() }.getOrNull() == path }) {
                         launchSnackbar(alreadyAddedLabel)
@@ -219,8 +206,7 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                             check(path.isDirectory) { "$path is not a directory" }
                             keepNoMediaFileStatus(path)
                             val uriStr = path.toUri().toString()
-                            foldLegacyLocation()
-                            Settings.downloadLocations.value = Settings.downloadLocations.value + uriStr
+                            Settings.downloadLocations.value = foldLegacyDownloadLocation() + uriStr
                             Settings.defaultDownloadLocationUri.value = uriStr
                             downloadLocation = path
                             invalidateDownloadLocationCache()
@@ -352,8 +338,7 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                         if (uriStr in Settings.downloadLocations.value) {
                             launchSnackbar(string(R.string.settings_download_location_already_added))
                         } else {
-                            foldLegacyLocation()
-                            Settings.downloadLocations.value = Settings.downloadLocations.value + uriStr
+                            Settings.downloadLocations.value = foldLegacyDownloadLocation() + uriStr
                             Settings.smbLocations.value = Settings.smbLocations.value + uriStr
                             // The first location added is the one downloads should go to
                             // until another is picked, the same as a local one does.

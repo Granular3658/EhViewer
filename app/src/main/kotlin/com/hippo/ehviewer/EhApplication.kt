@@ -60,7 +60,7 @@ import com.hippo.ehviewer.coil.QrCodeInterceptor
 import com.hippo.ehviewer.dailycheck.checkDawn
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadsFilterMode
-import com.hippo.ehviewer.download.downloadLocation
+import com.hippo.ehviewer.download.foldLegacyDownloadLocation
 import com.hippo.ehviewer.ktbuilder.diskCache
 import com.hippo.ehviewer.ktbuilder.imageLoader
 import com.hippo.ehviewer.ktor.Cronet
@@ -143,17 +143,20 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
             }
         }
         launchIO {
-            // One-shot: fold the legacy single download location into the multi-location set.
-            // Guarded by downloadLocationsMigrated so that clearing every configured
-            // location later does not resurrect the legacy one on the next launch.
+            // One-shot: fold the legacy single download location into the
+            // multi-location set. Guarded by downloadLocationsMigrated so that
+            // clearing every configured location later does not resurrect the
+            // legacy one on the next launch.
+            //
+            // This runs whether or not a location was ever configured by hand: on
+            // a fresh install there is none, and the private directory the
+            // downloader writes to is only a row in the settings list while the
+            // set is empty. Folding it in on the first launch makes it a location
+            // like any other, so no screen that adds one can take it away -- which
+            // is what happened when the set was left empty until the first share
+            // arrived.
             if (!Settings.downloadLocationsMigrated.value) {
-                if (Settings.downloadLocations.value.isEmpty() && Settings.downloadScheme != null) {
-                    runCatching {
-                        val legacyUri = downloadLocation.toUri().toString()
-                        Settings.downloadLocations.value = setOf(legacyUri)
-                        Settings.defaultDownloadLocationUri.value = legacyUri
-                    }.onFailure { logcat(it) }
-                }
+                runCatching { foldLegacyDownloadLocation() }.onFailure { logcat(it) }
                 Settings.downloadLocationsMigrated.value = true
             }
             EhTagDatabase.launchUpdate()
