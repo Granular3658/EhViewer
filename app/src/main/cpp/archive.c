@@ -1237,14 +1237,27 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterAppend(JNIEnv *env, jclass cl
             continue;
         }
         ssize_t len;
-        do {
+        // A read that fails is not the end of the entry: the loop used to treat
+        // both the same way, so a share that stopped mid-page left a truncated
+        // entry behind and the write still counted as done.
+        int failed = 0;
+        for (;;) {
             len = read(fd, buff, sizeof(buff));
-            if (len > 0 && archive_write_data(arc, buff, (size_t)len) < 0) {
-                LOGE("%s%s", "archive data failed: ", archive_error_string(arc));
+            if (len == 0)
+                break;
+            if (len < 0) {
+                LOGE("%s%d", "read failed on entry ", i);
+                failed = 1;
                 break;
             }
-        } while (len > 0);
-        if (archive_write_finish_entry(arc) == ARCHIVE_OK) {
+            if (archive_write_data(arc, buff, (size_t)len) < 0) {
+                LOGE("%s%s", "archive data failed: ", archive_error_string(arc));
+                failed = 1;
+                break;
+            }
+        }
+        int finished = archive_write_finish_entry(arc) == ARCHIVE_OK;
+        if (!failed && finished) {
             written++;
         }
         archive_entry_clear(entry);

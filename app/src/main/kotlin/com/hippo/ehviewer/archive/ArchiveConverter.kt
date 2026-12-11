@@ -44,7 +44,10 @@ import com.hippo.ehviewer.spider.FileNameRegex
 import com.hippo.ehviewer.spider.TEMP_SUFFIX as PAGE_TEMP_SUFFIX
 import com.hippo.ehviewer.util.LocalEntry
 import com.hippo.ehviewer.util.listLocalEntries
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -151,7 +154,7 @@ suspend fun convertArchive(
         val entries = (0 until count).map { index ->
             val size = reader.sizeOf(index)
             check(!needsSizes || size >= 0) { "Entry ${index + 1} has no length in the source" }
-            Entry(reader.nameOf(index), size.coerceAtLeast(0)) { pipe -> reader.copyTo(index, pipe.fd) }
+            Entry(reader.nameOf(index), size.coerceAtLeast(0)) { pipe, _ -> reader.copyTo(index, pipe.fd) }
         }
         // A DwarFS image hands out its entries one at a time -- the image itself is
         // behind one lock, and that lock is held for the whole copy. Several
@@ -194,7 +197,7 @@ suspend fun packDirectory(
     val needsSizes = format == Settings.ARCHIVE_CBZ
     val entries = files.map { file ->
         check(!needsSizes || file.size >= 0) { "${file.name} has no length in the listing" }
-        Entry(file.name, file.size.coerceAtLeast(0)) { pipe -> streamInto(file.path, pipe) }
+        Entry(file.name, file.size.coerceAtLeast(0)) { pipe, onBytes -> streamInto(file.path, pipe, onBytes) }
     }
     val packed = writeArchive(target, format, entries, CHUNK, onProgress)
     if (deleteSource) deleteRecursively(source)
@@ -234,7 +237,7 @@ suspend fun convertGalleryArchive(
             // `getExtension`, which reads the zip side's own table -- a DwarFS
             // image has no such table, and asking it for one is a null dereference.
             val name = reader.nameOf(index)
-            Entry(entryName(index, name.substringAfterLast('.')), reader.sizeOf(index).coerceAtLeast(0)) { pipe ->
+            Entry(entryName(index, name.substringAfterLast('.')), reader.sizeOf(index).coerceAtLeast(0)) { pipe, _ ->
                 reader.copyTo(index, pipe.fd)
             }
         }
@@ -289,7 +292,7 @@ suspend fun packGalleryImages(
         .sortedBy { it.name }
     check(pages.isNotEmpty()) { "The gallery holds no pages" }
     val entries = pages.map { page ->
-        Entry(page.name, page.size) { pipe -> streamInto(directory / page.name, pipe) }
+        Entry(page.name, page.size) { pipe, onBytes -> streamInto(directory / page.name, pipe, onBytes) }
     }
     val packed = writeArchive(directory / "$gid${archiveSuffixOf(format)}", format, entries, CHUNK, onProgress)
     // The archive is in place, so the files it was built from are the copy nothing
@@ -320,7 +323,7 @@ private suspend fun writeLoosePages(
         currentCoroutineContext().ensureActive()
         val opened = (directory / entry.name).openFileDescriptor("wt")
         try {
-            check(entry.copyTo(opened)) { "${entry.name} could not be written" }
+            check(entry.copyTo(opened) { }) { "${entry.name} could not be written" }
         } finally {
             runCatching { opened.close() }
         }
@@ -399,6 +402,12 @@ private suspend fun writeArchive(
     onProgress: (Long, Long) -> Unit,
 ): ConvertedArchive {
     val part = target.parent!! / (target.name + TEMP_SUFFIX)
+    // Asked before any of the source is read. A share that refuses the file says
+    // so when the write is created, but nothing asks until the writer has
+    // something to flush -- and DwarFS buffers a whole block before its first
+    // one, so a read-only directory used to be discovered only after the entire
+    // source had gone past. One byte, written and closed, is the whole question.
+    checkWritable(part)
     var output: ParcelFileDescriptor? = null
     var completed = false
     try {
@@ -416,9 +425,32 @@ private suspend fun writeArchive(
             runCatching { target.metadataOrNull()?.size }.getOrNull() ?: -1L,
             entries.sumOf(Entry::size),
         )
+    } catch (e: Throwable) {
+        // The share knows why the write stopped -- a directory that refuses the
+        // file says so, and the pipe only says the write is broken. Its reason is
+        // the one worth showing, so it is what is thrown -- unless the write was
+        // stopped from outside, which is not a failure to report.
+        val refused = runCatching { output?.close() }.exceptionOrNull()
+        throw if (e is CancellationException || refused == null) e else refused.apply { addSuppressed(e) }
     } finally {
         runCatching { output?.close() }
         if (!completed) runCatching { part.delete() }
+    }
+}
+
+/**
+ * Fails when the destination will not take the file, before the source is read.
+ *
+ * The descriptor is closed here rather than left to the writer, because closing
+ * is what waits for the bytes to have been taken: a share that refuses the file
+ * reports it there.
+ */
+private fun checkWritable(part: Path) {
+    try {
+        ParcelFileDescriptor.AutoCloseOutputStream(part.openFileDescriptor("rwt")).use { it.write(0) }
+    } catch (e: Throwable) {
+        runCatching { part.delete() }
+        throw e
     }
 }
 
@@ -442,31 +474,7 @@ private suspend fun writeEntries(
             currentCoroutineContext().ensureActive()
             onProgress(done, total)
             val end = minOf(start + chunk, entries.size)
-            val sources = ArrayList<Source>(end - start)
-            val pipes = ArrayList<ParcelFileDescriptor>(end - start)
-            try {
-                coroutineScope {
-                    for (index in start until end) {
-                        val entry = entries[index]
-                        val (readSide, writeSide) = ParcelFileDescriptor.createPipe()
-                        pipes += readSide
-                        sources += Source(readSide.fd, entry.size, entry.name)
-                        // The copy blocks until the writer has taken every byte,
-                        // and the writer only takes them once it reaches this
-                        // entry, so the two run against each other.
-                        launch(Dispatchers.IO) {
-                            try {
-                                check(entry.copyTo(writeSide)) { "${entry.name} could not be read" }
-                            } finally {
-                                runCatching { writeSide.close() }
-                            }
-                        }
-                    }
-                    written += writer.append(sources)
-                }
-            } finally {
-                pipes.forEach { runCatching { it.close() } }
-            }
+            written += appendChunk(writer, entries.subList(start, end), done, total, onProgress)
             done += entries.subList(start, end).sumOf(Entry::size)
             onProgress(done, total)
         }
@@ -481,8 +489,96 @@ private suspend fun writeEntries(
     }
 }
 
-/** One entry on its way into the new archive, and how to read it. */
-private class Entry(val name: String, val size: Long, val copyTo: (ParcelFileDescriptor) -> Boolean)
+/**
+ * Feeds one chunk of entries to the writer and returns how many it took.
+ *
+ * Each copy runs beside the writer and blocks until the writer has taken its
+ * bytes, so the two meet in the middle of a pipe. That is what makes the
+ * stopping order matter, and it is not obvious: when the write stops -- the
+ * share refuses the file, or the job is cancelled -- the copies are blocked in
+ * `write` and the writer is blocked in `read`, and neither a cancellation nor a
+ * descriptor closed on the other side wakes them. A coroutine that waits for a
+ * child stuck in a blocking write waits forever, which is a dialog that cannot
+ * be cancelled and cannot be closed.
+ *
+ * So both ends are closed here, read ends first: that is what gives a blocked
+ * copy its broken pipe, and the write ends are what give the writer its end of
+ * the file. Only then does the scope wait for the copies, and by then they are
+ * on their way out.
+ */
+private suspend fun appendChunk(
+    writer: Writer,
+    entries: List<Entry>,
+    base: Long,
+    total: Long,
+    onProgress: (Long, Long) -> Unit,
+): Int {
+    val readSides = ArrayList<ParcelFileDescriptor>(entries.size)
+    val writeSides = ArrayList<ParcelFileDescriptor>(entries.size)
+    val sources = ArrayList<Source>(entries.size)
+    // The bytes this chunk has copied so far, reported as they go: a pack used to
+    // move the bar only when a whole chunk was in, which for one large file is the
+    // end of the job.
+    val copied = AtomicLong(0)
+    fun stop() {
+        readSides.forEach { runCatching { it.close() } }
+        writeSides.forEach { runCatching { it.close() } }
+    }
+    try {
+        return coroutineScope {
+            for (entry in entries) {
+                val (readSide, writeSide) = ParcelFileDescriptor.createPipe()
+                readSides += readSide
+                writeSides += writeSide
+                sources += Source(readSide.fd, entry.size, entry.name)
+                launch(Dispatchers.IO) {
+                    try {
+                        check(entry.copyTo(writeSide) { bytes -> onProgress(base + copied.addAndGet(bytes), total) }) {
+                            "${entry.name} could not be read"
+                        }
+                    } finally {
+                        runCatching { writeSide.close() }
+                    }
+                }
+            }
+            // Cancelling this job is the only thing that reaches a copy blocked in
+            // a write, and the writer blocked in a read beside it: both are inside
+            // native or IO calls that never look at a cancellation flag. Closing
+            // the pipes is what lets them return.
+            val abort = launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    stop()
+                }
+            }
+            try {
+                writer.append(sources)
+            } finally {
+                abort.cancel()
+                stop()
+            }
+        }
+    } catch (e: Throwable) {
+        // A write that broke because the job was cancelled is a cancellation, not
+        // a broken archive. The pipes being closed is what breaks it, so the
+        // failure arrives here looking like one -- and the dialog would say the
+        // conversion failed when all the user did was stop it.
+        currentCoroutineContext().ensureActive()
+        throw e
+    } finally {
+        stop()
+    }
+}
+
+/**
+ * One entry on its way into the new archive, and how to read it.
+ *
+ * The copy takes the pipe to write into and a sink for the bytes it has written
+ * so far, so a bar can follow the bytes rather than the entries: a pack of one
+ * large file has nothing else to report between its start and its end.
+ */
+private class Entry(val name: String, val size: Long, val copyTo: (ParcelFileDescriptor, (Long) -> Unit) -> Boolean)
 
 /** One file under a folder being packed, with the name it will get in the archive. */
 private class PackedFile(val path: Path, val name: String, val size: Long)
@@ -521,12 +617,25 @@ private suspend fun listEntries(directory: Path): List<LocalEntry> = if (directo
     directory.listLocalEntries()
 }
 
-/** Copies one file on the share into [target], closing it so the writer sees the end. */
-private fun streamInto(file: Path, target: ParcelFileDescriptor): Boolean = runCatching {
+/**
+ * Copies one file on the share into [target], closing it so the writer sees the
+ * end.
+ *
+ * The bytes are counted as they pass rather than at the end: this is the copy a
+ * pack is made of, and a bar that only hears about a file once it is in has
+ * nothing to say while the largest one goes.
+ */
+private fun streamInto(file: Path, target: ParcelFileDescriptor, onBytes: (Long) -> Unit): Boolean = runCatching {
     file.openFileDescriptor("r").use { source ->
         ParcelFileDescriptor.AutoCloseInputStream(source).use { input ->
             ParcelFileDescriptor.AutoCloseOutputStream(target).use { output ->
-                input.copyTo(output, DEFAULT_BUFFER_SIZE)
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    onBytes(read.toLong())
+                }
             }
         }
     }

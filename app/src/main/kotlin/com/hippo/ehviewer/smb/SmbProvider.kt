@@ -232,8 +232,13 @@ class SmbProvider : ContentProvider() {
                     handle?.let { smbHandle ->
                         runCatching { runBlocking { SmbRepository.writeClose(smbHandle.value) } }
                     }
+                    // Only this end is ours. The write side is the descriptor the
+                    // caller is writing into: closing it here closes it under the
+                    // caller, whose next write then lands on EBADF or, worse, on
+                    // whatever has taken the descriptor number since. Closing this
+                    // end is what the caller needs anyway -- its writes get a
+                    // broken pipe, which is how it learns the share refused them.
                     runCatching { readSide.close() }
-                    runCatching { writeSide.close() }
                     finished.countDown()
                     streamSlots.release()
                 }
@@ -254,7 +259,10 @@ class SmbProvider : ContentProvider() {
                         finished.await(120, TimeUnit.SECONDS)
                         if (!reported) {
                             reported = true
-                            failure.get()?.let { throw IOException("SMB write failed: $uri", it) }
+                            // The server's own refusal, not just the descriptor
+                            // that broke: "SMB write failed" alone does not say
+                            // whether the share is read-only, full or gone.
+                            failure.get()?.let { throw IOException("SMB write failed: $uri: ${it.message}", it) }
                         }
                     }
                 }
