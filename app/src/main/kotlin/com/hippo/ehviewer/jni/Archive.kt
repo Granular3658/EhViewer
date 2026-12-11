@@ -61,6 +61,7 @@ external fun closeArchive(archive: Long)
  */
 external fun releaseByteBuffer(archive: Long, buffer: ByteBuffer)
 
-external fun archiveWriterOpen(arcFd: Int): Int
-external fun archiveWriterAppend(fdBatch: IntArray, sizes: LongArray, names: Array<String>, size: Int): Int
-external fun archiveWriterClose(): Int
+/** Opens a zip writer over [arcFd] and returns its id, or 0 when it cannot. */
+external fun archiveWriterOpen(arcFd: Int): Long
+external fun archiveWriterAppend(writer: Long, fdBatch: IntArray, sizes: LongArray, names: Array<String>, size: Int): Int
+external fun archiveWriterClose(writer: Long): Int

@@ -1087,19 +1087,86 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_releaseByteBuffer(JNIEnv *env, jclass thiz
 // entry is written -- on a share that is a pipe with a worker thread behind it,
 // so opening them all up front exhausts threads and descriptors. The caller
 // therefore opens a bounded chunk, appends it, closes it, and repeats.
-static pthread_mutex_t archive_writer_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct archive *archive_writer = NULL;
+//
+// One per open, like `archive_handle`: a conversion writes one archive while a
+// download finishing can be writing another, and a single slot made the second
+// one fail with "an archive is already being written" -- which reads as the
+// gallery being broken rather than as a refusal.
+typedef struct {
+    uint64_t id;
+    struct archive *arc;
+    /* One append at a time per writer. libarchive objects are not shared between
+     * threads, and two appends on one writer would interleave their entries. */
+    pthread_mutex_t lock;
+} archive_writer_handle;
 
-JNIEXPORT jint JNICALL
+#define MAX_ARCHIVE_WRITERS 4
+static pthread_mutex_t writers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static archive_writer_handle *writers[MAX_ARCHIVE_WRITERS];
+static uint64_t next_writer_id = 1;
+
+static archive_writer_handle *writer_get(uint64_t id) {
+    archive_writer_handle *found = NULL;
+    if (id == 0)
+        return NULL;
+    pthread_mutex_lock(&writers_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_WRITERS; i++) {
+        if (writers[i] && writers[i]->id == id) {
+            found = writers[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&writers_mutex);
+    return found;
+}
+
+static archive_writer_handle *writer_new(struct archive *arc) {
+    archive_writer_handle *w = calloc(1, sizeof(archive_writer_handle));
+    if (!w)
+        return NULL;
+    w->id = next_writer_id++;
+    w->arc = arc;
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_mutex_lock(&writers_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_WRITERS; i++) {
+        if (!writers[i]) {
+            writers[i] = w;
+            pthread_mutex_unlock(&writers_mutex);
+            return w;
+        }
+    }
+    pthread_mutex_unlock(&writers_mutex);
+    pthread_mutex_destroy(&w->lock);
+    free(w);
+    return NULL;
+}
+
+/* Takes the writer out of the table. The caller owns `arc` from here. */
+static void writer_unregister(archive_writer_handle *w) {
+    if (!w)
+        return;
+    pthread_mutex_lock(&writers_mutex);
+    for (int i = 0; i < MAX_ARCHIVE_WRITERS; i++) {
+        if (writers[i] == w)
+            writers[i] = NULL;
+    }
+    pthread_mutex_unlock(&writers_mutex);
+}
+
+static void writer_free(archive_writer_handle *w) {
+    if (!w)
+        return;
+    writer_unregister(w);
+    pthread_mutex_destroy(&w->lock);
+    free(w);
+}
+
+/// Opens a zip writer over `arc_fd` and returns its id, or 0 when it cannot be
+/// opened.
+JNIEXPORT jlong JNICALL
 Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterOpen(JNIEnv *env, jclass clazz, jint arc_fd) {
     EH_UNUSED(env);
     EH_UNUSED(clazz);
-    pthread_mutex_lock(&archive_writer_lock);
-    if (archive_writer != NULL) {
-        pthread_mutex_unlock(&archive_writer_lock);
-        LOGE("%s", "an archive is already being written");
-        return -1;
-    }
     struct archive *arc = archive_write_new();
     archive_write_set_format_zip(arc);
     archive_write_zip_set_compression_store(arc);
@@ -1111,29 +1178,29 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterOpen(JNIEnv *env, jclass claz
     if (archive_write_open_fd(arc, arc_fd) != ARCHIVE_OK) {
         LOGE("%s%s", "archive open failed: ", archive_error_string(arc));
         archive_write_free(arc);
-        pthread_mutex_unlock(&archive_writer_lock);
-        return -1;
+        return 0;
     }
-    archive_writer = arc;
-    pthread_mutex_unlock(&archive_writer_lock);
-    return 0;
+    archive_writer_handle *w = writer_new(arc);
+    if (!w) {
+        LOGE("%s", "no room for another archive writer");
+        archive_write_free(arc);
+        return 0;
+    }
+    return (jlong) w->id;
 }
 
 /// Appends one chunk of entries to the archive opened by archiveWriterOpen.
-/// Returns the number of entries written, or -1 when no archive is open.
+/// Returns the number of entries written, or -1 when that writer is gone.
 JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterAppend(JNIEnv *env, jclass clazz, jintArray fd_batch, jlongArray sizes, jobjectArray names, jint size) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterAppend(JNIEnv *env, jclass clazz, jlong writer, jintArray fd_batch, jlongArray sizes, jobjectArray names, jint size) {
     EH_UNUSED(clazz);
-    pthread_mutex_lock(&archive_writer_lock);
-    struct archive *arc = archive_writer;
-    if (arc == NULL) {
-        pthread_mutex_unlock(&archive_writer_lock);
+    archive_writer_handle *w = writer_get((uint64_t) writer);
+    if (!w)
         return -1;
-    }
-    if (size <= 0) {
-        pthread_mutex_unlock(&archive_writer_lock);
+    if (size <= 0)
         return 0;
-    }
+    pthread_mutex_lock(&w->lock);
+    struct archive *arc = w->arc;
     struct stat st;
     char buff[8192];
     jint fdBatch[size];
@@ -1183,33 +1250,35 @@ Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterAppend(JNIEnv *env, jclass cl
         archive_entry_clear(entry);
     }
     archive_entry_free(entry);
-    pthread_mutex_unlock(&archive_writer_lock);
+    pthread_mutex_unlock(&w->lock);
     return written;
 }
 
 /// Closes the archive opened by archiveWriterOpen, writing its central
-/// directory. Returns 0 on success, -1 when none was open or the central
+/// directory. Returns 0 on success, -1 when that writer is gone or the central
 /// directory could not be written.
 JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterClose(JNIEnv *env, jclass clazz) {
+Java_com_hippo_ehviewer_jni_ArchiveKt_archiveWriterClose(JNIEnv *env, jclass clazz, jlong writer) {
     EH_UNUSED(env);
     EH_UNUSED(clazz);
-    pthread_mutex_lock(&archive_writer_lock);
-    struct archive *arc = archive_writer;
-    archive_writer = NULL;
-    pthread_mutex_unlock(&archive_writer_lock);
-    if (arc == NULL) {
+    archive_writer_handle *w = writer_get((uint64_t) writer);
+    if (!w)
         return -1;
-    }
+    // Out of the table first, so no new caller can reach it while it closes.
+    writer_unregister(w);
+    pthread_mutex_lock(&w->lock);
     // The central directory and the end-of-central-directory record are written
     // here, and they are what makes the file an archive at all. A share that
     // filled up or dropped during them leaves several gigabytes of entry data
     // that nothing can open, so this failure has to reach the caller: it used to
     // be dropped, which reported a failed export as a finished one.
-    int ret = archive_write_close(arc);
+    int ret = archive_write_close(w->arc);
     if (ret != ARCHIVE_OK) {
-        LOGE("%s%s", "archive close failed: ", archive_error_string(arc));
+        LOGE("%s%s", "archive close failed: ", archive_error_string(w->arc));
     }
-    archive_write_free(arc);
+    archive_write_free(w->arc);
+    w->arc = NULL;
+    pthread_mutex_unlock(&w->lock);
+    writer_free(w);
     return ret == ARCHIVE_OK ? 0 : -1;
 }

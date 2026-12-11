@@ -563,6 +563,7 @@ private class Writer(private val dwarfs: Boolean, private val handle: Long) {
         )
     } else {
         archiveWriterAppend(
+            handle,
             sources.map(Source::fd).toIntArray(),
             sources.map(Source::size).toLongArray(),
             sources.map(Source::name).toTypedArray(),
@@ -571,7 +572,7 @@ private class Writer(private val dwarfs: Boolean, private val handle: Long) {
     }
 
     fun close() {
-        val code = if (dwarfs) dwarfsWriterClose(handle) else archiveWriterClose()
+        val code = if (dwarfs) dwarfsWriterClose(handle) else archiveWriterClose(handle)
         check(code == 0) { "Failed to finish the archive" }
     }
 }
@@ -579,8 +580,11 @@ private class Writer(private val dwarfs: Boolean, private val handle: Long) {
 private fun openWriter(fd: Int, dwarfs: Boolean): Writer = if (dwarfs) {
     Writer(true, dwarfsWriterOpen(fd, Settings.dwarfsCompressionLevel.value))
 } else {
-    check(archiveWriterOpen(fd) == 0) { "The archive writer could not be opened" }
-    Writer(false, 0)
+    // An id, not a status: a conversion writing an archive and a download
+    // finishing into another are two writers, and each has its own.
+    val writer = archiveWriterOpen(fd)
+    check(writer != 0L) { "The archive writer could not be opened" }
+    Writer(false, writer)
 }
 
 /** The entries of an archive, whichever of the two formats it is in. */

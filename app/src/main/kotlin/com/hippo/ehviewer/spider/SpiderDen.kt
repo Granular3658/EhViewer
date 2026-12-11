@@ -429,8 +429,11 @@ class SpiderDen(val info: GalleryInfo) {
     private fun openWriter(fd: Int, format: Int) = if (format == Settings.ARCHIVE_DWARFS) {
         ArchiveWriter(dwarfs = true, handle = dwarfsWriterOpen(fd, Settings.dwarfsCompressionLevel.value))
     } else {
-        check(archiveWriterOpen(fd) == 0) { "Failed to open archive for writing" }
-        ArchiveWriter(dwarfs = false, handle = 0)
+        // An id, not a status: a download finishing here and a conversion writing
+        // another gallery are two writers, and each has its own.
+        val writer = archiveWriterOpen(fd)
+        check(writer != 0L) { "Failed to open archive for writing" }
+        ArchiveWriter(dwarfs = false, handle = writer)
     }
 
     /**
@@ -564,6 +567,7 @@ class SpiderDen(val info: GalleryInfo) {
             )
         } else {
             archiveWriterAppend(
+                handle,
                 sources.map(ArchiveSource::fd).toIntArray(),
                 sources.map(ArchiveSource::size).toLongArray(),
                 sources.map(ArchiveSource::name).toTypedArray(),
@@ -580,7 +584,7 @@ class SpiderDen(val info: GalleryInfo) {
          * to be dropped, which reported a failed export as a finished one.
          */
         fun close() {
-            val code = if (dwarfs) dwarfsWriterClose(handle) else archiveWriterClose()
+            val code = if (dwarfs) dwarfsWriterClose(handle) else archiveWriterClose(handle)
             check(code == 0) { "Failed to finish the archive" }
         }
     }
