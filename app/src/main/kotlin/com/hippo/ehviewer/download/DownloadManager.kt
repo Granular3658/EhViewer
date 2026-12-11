@@ -219,7 +219,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         }
     }
 
-    suspend fun startDownload(galleryInfo: BaseGalleryInfo, label: String?) {
+    suspend fun startDownload(galleryInfo: BaseGalleryInfo, label: String?, location: String? = null) {
         if (mCurrentTask?.gid == galleryInfo.gid) {
             // It is current task
             return
@@ -251,6 +251,14 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             info = DownloadInfo(galleryInfo.asEntity(), galleryInfo.downloadDirname())
             info.label = label
             info.state = DownloadInfo.STATE_WAIT
+            // The location was picked for this download alone. It is written down
+            // before the directory exists, because that record is what the den
+            // resolves against: without it a new download lands at the default
+            // location and the pick would only have been a dialog.
+            if (location != null) {
+                info.location = location
+                EhDB.putDownloadLocation(galleryInfo.gid, galleryInfo.downloadDirname(), location)
+            }
             // Add to all download list and map
             sortMutex.withLock {
                 allInfoList.insertWith(info, sortMode.comparator())
@@ -1464,7 +1472,7 @@ private suspend fun Path.holdsGallery(gid: Long?): Boolean {
  * one any more -- a location removed from the settings still has its downloads,
  * and their directories are then found the slow way.
  */
-private fun recordedLocationPath(location: String?): Path? = location?.let { saved -> allDownloadLocations.firstOrNull { it.toString() == saved } }
+internal fun recordedLocationPath(location: String?): Path? = location?.let { saved -> allDownloadLocations.firstOrNull { it.toString() == saved } }
 
 /**
  * The archive names this app looks for, in the order it prefers them.

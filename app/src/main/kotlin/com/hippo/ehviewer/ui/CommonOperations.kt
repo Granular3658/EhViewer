@@ -17,6 +17,7 @@ package com.hippo.ehviewer.ui
 
 import android.Manifest
 import android.content.Context
+import android.net.Uri
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +41,7 @@ import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.exists
 import com.ehviewer.core.files.isDirectory
 import com.ehviewer.core.files.isSmb
+import com.ehviewer.core.files.toOkioPath
 import com.ehviewer.core.files.write
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
@@ -74,6 +76,7 @@ import com.hippo.ehviewer.ui.tools.awaitSelectItemWithIcon
 import com.hippo.ehviewer.ui.tools.awaitSelectItemWithIconAndTextField
 import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.util.bgWork
+import com.hippo.ehviewer.util.displayPath
 import com.hippo.ehviewer.util.requestPermission
 import com.hippo.ehviewer.util.restartApplication
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
@@ -132,6 +135,42 @@ suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGaller
     }
     var justStart = forceDefault
     var label: String? = null
+    // The location picked for this download, when the user was asked.
+    var location: String? = null
+    // Asked before the label, because where a gallery is written is the choice
+    // that is awkward to undo later -- moving a directory between locations is a
+    // copy -- while a label can be changed from the download list at any time.
+    if (!forceDefault && Settings.alwaysAskDownloadLocation.value) {
+        // The configured strings themselves, not the paths they resolve to: the
+        // default is stored as a string and compared as one, and a path does not
+        // always spell it the same way -- a `file` location resolves to a bare
+        // path, a recorded location is written as one.
+        val locations = Settings.downloadLocations.value.mapNotNull { uriStr ->
+            runCatching { Uri.parse(uriStr).toOkioPath() }.getOrNull()?.let { uriStr to it }
+        }.sortedBy { it.first }
+        // A single location is no choice at all.
+        if (locations.size > 1) {
+            val (picked, checked) = awaitSelectItemWithCheckBox(
+                items = locations.map { (uriStr, path) ->
+                    // An SMB location is a URL the user typed, so it reads better
+                    // as it was typed; a local one is a SAF path, which is only
+                    // readable once it is displayed the way the settings show it.
+                    if (uriStr in Settings.smbLocations.value) uriStr else Uri.parse(uriStr).displayPath ?: path.toString()
+                },
+                title = R.string.settings_download_location_title,
+                checkBoxText = R.string.remember_download_location,
+            )
+            locations.getOrNull(picked)?.let { (uriStr, _) ->
+                location = uriStr
+                // Ticking the box is what the settings switch does: stop asking,
+                // and use this location from now on.
+                if (checked) {
+                    Settings.defaultDownloadLocationUri.value = uriStr
+                    Settings.alwaysAskDownloadLocation.value = false
+                }
+            }
+        }
+    }
     // Get default download label
     if (!justStart && Settings.hasDefaultDownloadLabel) {
         label = Settings.defaultDownloadLabel
@@ -145,7 +184,7 @@ suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGaller
     if (justStart) {
         // Got default label
         for (gi in toAdd) {
-            DownloadService.startDownload(gi, label)
+            DownloadService.startDownload(gi, label, location)
         }
         // Notify
         tip(R.string.added_to_download_list)
@@ -166,7 +205,7 @@ suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGaller
         val label1 = if (selected == 0) null else items[selected].takeIf { DownloadManager.containLabel(it) }
         // Start download
         for (gi in toAdd) {
-            DownloadService.startDownload(gi, label1)
+            DownloadService.startDownload(gi, label1, location)
         }
         // Save settings
         if (checked) {

@@ -137,6 +137,12 @@ object Settings : DataStorePreferences(null) {
     val archiveAtHomeKey = stringPref("archive_at_home_key", "")
 
     val defaultDownloadLocationUri = stringOrNullPref("default_download_location")
+
+    // Ask which location to save to every time a download is added, the way a
+    // default download label can be asked for instead of used. Off by default:
+    // until a second location is configured there is nothing to ask about, and
+    // this must not turn an existing single-location setup into a dialog.
+    val alwaysAskDownloadLocation = boolPref("always_ask_download_location", false)
     val showDownloadSource = boolPref("show_download_source", false)
 
     // One-shot flag: the legacy single location has been folded into downloadLocations.

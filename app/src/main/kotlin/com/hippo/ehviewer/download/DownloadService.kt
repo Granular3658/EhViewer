@@ -111,7 +111,8 @@ class DownloadService :
             ACTION_START -> {
                 val gi = intent.getBundleExtra(KEY_GALLERY_INFO) ?: return
                 val label = intent.getStringExtra(KEY_LABEL)
-                deferredMgr.await().startDownload(decodeFromSavedState(gi), label)
+                val location = intent.getStringExtra(KEY_LOCATION)
+                deferredMgr.await().startDownload(decodeFromSavedState(gi), label, location)
             }
             ACTION_START_RANGE -> {
                 val gidList = intent.getLongArrayExtra(KEY_GID_LIST)
@@ -440,6 +441,7 @@ class DownloadService :
         const val ACTION_CLEAR = "clear"
         const val KEY_GALLERY_INFO = "gallery_info"
         const val KEY_LABEL = "label"
+        const val KEY_LOCATION = "location"
         const val KEY_GID = "gid"
         const val KEY_GID_LIST = "gid_list"
         const val KEY_ACTION = "action"
@@ -461,9 +463,10 @@ class DownloadService :
         }
 
         context(_: Context)
-        fun startDownload(info: BaseGalleryInfo, label: String? = null) = startService(ACTION_START) {
+        fun startDownload(info: BaseGalleryInfo, label: String? = null, location: String? = null) = startService(ACTION_START) {
             putExtra(KEY_GALLERY_INFO, encodeToSavedState(info))
             label?.let { putExtra(KEY_LABEL, it) }
+            location?.let { putExtra(KEY_LOCATION, it) }
         }
 
         context(_: Context)

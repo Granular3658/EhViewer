@@ -48,6 +48,7 @@ import com.hippo.ehviewer.coil.suspendEdit
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.defaultDownloadLocation
 import com.hippo.ehviewer.download.findArchive
+import com.hippo.ehviewer.download.recordedLocationPath
 import com.hippo.ehviewer.download.resolveDownloadDir
 import com.hippo.ehviewer.download.resolveDownloadDirSuspending
 import com.hippo.ehviewer.download.tempDownloadDir
@@ -830,7 +831,15 @@ suspend fun getGalleryDownloadDir(info: GalleryInfo): Path? {
  */
 suspend fun getGalleryWritableDownloadDir(info: GalleryInfo): Path {
     val dirname = info.downloadDirname()
-    val dir = resolveDownloadDirSuspending(EhDB.getDownloadLocation(info.gid), dirname)
+    val recorded = EhDB.getDownloadLocation(info.gid)
+    val dir = resolveDownloadDirSuspending(recorded, dirname)
+        // The directory may not exist yet -- that is the usual case for a new
+        // download, and the one where the recorded location is the only answer
+        // there is: the search above looks for a directory, and a location picked
+        // for a download that has not started has none. Falling through to the
+        // default here is what used to send a picked location's download to the
+        // default instead.
+        ?: recordedLocationPath(recorded)?.let { it / dirname }
         ?: defaultDownloadLocation / dirname
     dir.recordDownloadLocation(info.gid, dirname)
     return dir

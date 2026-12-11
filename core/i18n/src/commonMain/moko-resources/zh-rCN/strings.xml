@@ -394,6 +394,10 @@
     <string name="settings_download_concurrency_summary">最多同时下载 %s 张图片</string>
     <string name="settings_download_preload_image">预载图片</string>
     <string name="settings_download_preload_image_summary">向后预载 %s 张图片</string>
+    <string name="settings_download_always_ask_location">每次都询问我保存位置</string>
+    <string name="settings_download_always_ask_location_summary">每次下载时都会列出所有下载位置并询问保存到哪里。</string>
+    <string name="settings_download_location_title">下载位置</string>
+    <string name="remember_download_location">记住并设为默认下载位置</string>
     <string name="settings_download_smb_readahead">SMB 压缩包预读窗口（MB）</string>
     <string name="settings_download_smb_readahead_summary">读取共享上的压缩包时，提前把读到的位置之后的内容取进缓存。局域网里一个窗口只要几毫秒，基本无感；经公网连回家里时，这一下能把翻页前的往返省掉。0 表示不预读。最多占用上面 SMB 内存缓存的一半。</string>
     <string name="settings_download_download_origin_image">下载原图</string>

@@ -416,6 +416,10 @@
     <string name="settings_download_timeout_speed">Minimum download speed (in KB/s)</string>
     <string name="settings_download_preload_image">Preload image</string>
     <string name="settings_download_preload_image_summary">Preload next %s image</string>
+    <string name="settings_download_always_ask_location">Ask for the location every time</string>
+    <string name="settings_download_always_ask_location_summary">Every download lists all the download locations and asks which one to save to.</string>
+    <string name="settings_download_location_title">Download location</string>
+    <string name="remember_download_location">Remember, and set as the default location</string>
     <string name="settings_download_smb_readahead">SMB archive read-ahead (MB)</string>
     <string name="settings_download_smb_readahead_summary">While an archive on a share is read, the bytes after the reader are fetched into the cache ahead of time. Barely noticeable on a LAN, where a window is a few milliseconds; over the internet it takes the round trip off the next page turn. 0 turns it off. At most half the SMB memory cache above is used for it.</string>
     <string name="settings_download_download_origin_image">Download original image</string>
