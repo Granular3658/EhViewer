@@ -16,10 +16,15 @@
 package com.hippo.ehviewer.gallery
 
 import arrow.autoCloseScope
+import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.image.ImageSource
 import com.hippo.ehviewer.image.PathSource
 import com.hippo.ehviewer.smb.SmbLocation
+import com.hippo.ehviewer.smb.SmbRepository
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import moe.tarsin.kt.install
 import okio.Path
 
@@ -85,11 +90,11 @@ suspend inline fun <T> useImagesPageLoader(
                     // descriptor. Read the bytes into the cache instead and hand
                     // over a buffer over them, the way the archive and DwarFS
                     // loaders do.
-                    com.hippo.ehviewer.smb.SmbLocation.parseAny(path)?.let { location ->
-                        val handle = com.hippo.ehviewer.smb.SmbRepository.readAllIntoCache(location)
+                    SmbLocation.parseAny(path)?.let { location ->
+                        val handle = SmbRepository.readAllIntoCache(location)
                         if (handle != null) {
                             return com.hippo.ehviewer.image.byteBufferSource(handle.buffer) {
-                                com.hippo.ehviewer.smb.SmbRepository.release(handle.key)
+                                SmbRepository.release(handle.key)
                             }
                         }
                     }
@@ -98,13 +103,66 @@ suspend inline fun <T> useImagesPageLoader(
                         override val type by lazy { path.name.substringAfterLast('.', "") }
 
                         // A path holds nothing to release: the file is opened
-                        // when it is read, by the filesystem that understands
-                        // the scheme it names.
+                        // when it is read, by the filesystem that understands the
+                        // scheme it names.
                         override fun close() = Unit
                     }
                 }
 
-                override fun prefetchPages(pages: List<Int>, bounds: IntRange) = Unit
+                /**
+                 * Pages whose bytes are already in the SMB cache.
+                 *
+                 * Reading the same page again costs a `stat` round trip to learn
+                 * what the cache already knows, so a page is asked for once.
+                 */
+                val prefetched = ConcurrentHashMap.newKeySet<Int>()
+
+                /**
+                 * Fetch the bytes of the pages ahead, without decoding any of them.
+                 *
+                 * A page of a share costs one round trip per 512 KiB window when
+                 * it is asked for, which on a wide-area link is the whole of the
+                 * wait: a local page is read at memory speed and the decode is
+                 * what takes the time, but a page here waits on the wire first.
+                 * Reading it into the cache now moves that wait off the swipe.
+                 *
+                 * The cache is where the bytes go, so the amount that can be
+                 * fetched ahead is bounded by it rather than by memory: the
+                 * regions are evictable the moment the reference is handed back,
+                 * and a prefetch that fills the cache would only throw away the
+                 * pages just read. Hence a sixteenth of the budget, at about two
+                 * megabytes a page -- 4 pages of the 256 the setting defaults to.
+                 *
+                 * Only a share is fetched ahead. A local file has no round trip
+                 * to hide, and nothing here decodes, so a prefetch would not help
+                 * it.
+                 */
+                override fun prefetchPages(pages: List<Int>, bounds: IntRange) {
+                    val cacheMb = Settings.smbCacheSize.value
+                    if (cacheMb <= 0) return
+                    val budget = (cacheMb / 64).coerceAtLeast(1)
+                    val wanted = pages.filter { prefetched.add(it) }.take(budget)
+                    if (wanted.isEmpty()) return
+                    scope.launch(Dispatchers.IO) {
+                        for (index in wanted) {
+                            val location = SmbLocation.parseAny(paths[index])
+                            val handle = location?.let {
+                                runCatching { SmbRepository.readAllIntoCache(it) }.getOrNull()
+                            }
+                            if (handle == null) {
+                                // Nothing was fetched, so let a later request try
+                                // again rather than remember a failure.
+                                prefetched.remove(index)
+                                continue
+                            }
+                            // Hand the reference straight back: the bytes stay
+                            // resident and evictable, and the request for that page
+                            // then takes the resident path -- no round trip, no
+                            // second read of the same file.
+                            SmbRepository.release(handle.key)
+                        }
+                    }
+                }
 
                 override fun onRequest(index: Int, force: Boolean, orgImg: Boolean) = notifySourceReady(index)
             },
