@@ -472,6 +472,7 @@
     <string name="settings_advanced_dwarfs_compression_level_summary">zstd level %1$d. Higher is a smaller image and a slower write; 3 is the default.</string>
     <string name="settings_advanced_app_language_title">App language</string>
     <string name="settings_advanced_enable_quic">QUIC support</string>
+    <string name="settings_advanced_cronet_proxy">A proxy is configured, so requests go through OkHttp instead</string>
     <string name="settings_advanced_proxy">Proxy</string>
     <string name="settings_advanced_proxy_summary_1">%1$s %2$s:%3$d</string>
     <string name="settings_advanced_proxy_summary_2">%1$s</string>

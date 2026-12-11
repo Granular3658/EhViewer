@@ -2,7 +2,6 @@ package com.hippo.ehviewer.ktor
 
 import com.hippo.ehviewer.Settings
 import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
@@ -33,10 +32,21 @@ object EhProxy : ProxySelector() {
 
     /** Whether requests have to go through OkHttp to honour the setting. */
     val isConfigured: Boolean
-        get() = when (val proxy = current) {
-            null, Proxy.NO_PROXY -> false
-            else -> true
-        }
+        get() = isConfigured(Settings.proxyType.value, Settings.proxyIp.value, Settings.proxyPort.value)
+
+    /**
+     * Whether a proxy is configured, given the settings rather than reading them.
+     *
+     * The preferences are DataStore-backed, so a read right after a write still
+     * sees the snapshot from before it. A caller that has just saved a proxy has
+     * to ask this with the values it saved -- asking [isConfigured] there answers
+     * about the settings as they were, which is how saving a proxy came to look
+     * like no change at all.
+     */
+    fun isConfigured(type: Int, host: String?, port: Int): Boolean = when (type) {
+        TYPE_HTTP, TYPE_SOCKS -> !host.isNullOrBlank() && isValidPort(port)
+        else -> false
+    }
 
     override fun select(uri: URI): List<Proxy> = when (val proxy = current) {
         // 系统代理: whatever the platform says, which is what OkHttp would have
@@ -66,8 +76,11 @@ object EhProxy : ProxySelector() {
         val host = Settings.proxyIp.value
         val port = Settings.proxyPort.value
         if (host.isNullOrBlank() || !isValidPort(port)) return null
-        return runCatching {
-            Proxy(type, InetSocketAddress(InetAddress.getByName(host), port))
-        }.getOrNull()
+        // Unresolved on purpose. `select` is asked for a route on every
+        // connection, and resolving here would be a DNS lookup on the thread that
+        // is opening one -- and a name that does not resolve would make the proxy
+        // vanish, silently, as if 直接连接 had been chosen. OkHttp resolves the
+        // address when it connects, and a SOCKS proxy is handed the name anyway.
+        return Proxy(type, InetSocketAddress.createUnresolved(host, port))
     }
 }

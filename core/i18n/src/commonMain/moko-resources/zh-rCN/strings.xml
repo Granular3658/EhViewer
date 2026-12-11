@@ -453,6 +453,7 @@
     <string name="settings_advanced_dwarfs_compression_level_summary">zstd 等级 %1$d。越高镜像越小、写入越慢，默认 3。</string>
     <string name="settings_advanced_app_language_title">App 界面语言</string>
     <string name="settings_advanced_enable_quic">QUIC 支持</string>
+    <string name="settings_advanced_cronet_proxy">已配置代理，请求改由 OkHttp 发送，Cronet 不会启用</string>
     <string name="settings_advanced_proxy">代理</string>
     <string name="settings_advanced_proxy_summary_1">%1$s %2$s:%3$d</string>
     <string name="settings_advanced_proxy_summary_2">%1$s</string>

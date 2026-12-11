@@ -257,11 +257,40 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
         var initialized = false
             private set
 
+        /**
+         * The engine the running client was built on, or null before one exists.
+         *
+         * Null is not "OkHttp": a client that has not been built will be built
+         * from the settings as they are now, so there is nothing to restart for.
+         *
+         * Declared before [ktorClient] on purpose: the lazy body assigns it, and a
+         * property declared after that one could have its own initializer run
+         * afterwards and wipe what the body wrote.
+         */
+        @Volatile
+        var runningOnCronet: Boolean? = null
+            private set
+
+        /**
+         * Whether a client built with [proxyConfigured] would be on Cronet.
+         *
+         * The engine is chosen once, when [ktorClient] is built, so this is what
+         * the settings ask for -- not what the running client is. Comparing the
+         * two is what says whether a restart would change anything.
+         *
+         * [proxyConfigured] is a parameter because a caller that has just saved a
+         * proxy cannot read it back from the store yet; the default reads the
+         * settings, which is right everywhere else.
+         */
+        fun wantsCronet(proxyConfigured: Boolean = EhProxy.isConfigured) = isCronetAvailable && Settings.enableCronet.value && !proxyConfigured
+
         val ktorClient by lazy {
             // A configured proxy rules Cronet out: its HTTP proxy API is not what
             // we use, and it cannot do SOCKS at all. OkHttp can do both, at the
             // cost of QUIC, which only Cronet has.
-            if (isCronetAvailable && Settings.enableCronet.value && !EhProxy.isConfigured) {
+            val cronet = wantsCronet()
+            runningOnCronet = cronet
+            if (cronet) {
                 HttpClient(Cronet) {
                     engine { configureClient(Settings.enableQuic.value) }
                     configureCommon()

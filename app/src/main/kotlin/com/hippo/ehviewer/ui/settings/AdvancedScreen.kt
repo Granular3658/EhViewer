@@ -45,6 +45,7 @@ import com.hippo.ehviewer.asMutableState
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.ktor.EhProxy
 import com.hippo.ehviewer.ktor.isCronetAvailable
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.main.NavigationIcon
@@ -234,14 +235,35 @@ fun AnimatedVisibilityScope.AdvancedScreen(navigator: DestinationsNavigator) = S
             ProxyPreference()
             if (isCronetAvailable) {
                 val enableCronet = Settings.enableCronet.asMutableState()
+                // A configured proxy rules Cronet out (EhProxy, and the engine
+                // choice in EhApplication), so the switch says so instead of
+                // looking like it took effect and quietly not.
+                var proxyConfigured by remember { mutableStateOf(EhProxy.isConfigured) }
+                LaunchedEffect(Unit) {
+                    merge(
+                        Settings.proxyType.changesFlow(),
+                        Settings.proxyIp.changesFlow(),
+                        Settings.proxyPort.changesFlow(),
+                    ).collectLatest { proxyConfigured = EhProxy.isConfigured }
+                }
                 SwitchPreference(
                     title = "Enable Cronet",
+                    summary = if (proxyConfigured) stringResource(id = R.string.settings_advanced_cronet_proxy) else null,
                     state = enableCronet,
+                    // Off-limits rather than off-looking: with a proxy configured
+                    // the engine is OkHttp whatever this says, and a switch that
+                    // can be turned on and does nothing is worse than one that
+                    // says why it cannot.
+                    enabled = !proxyConfigured,
                 )
                 AnimatedVisibility(enableCronet.value) {
                     SwitchPreference(
                         title = stringResource(id = R.string.settings_advanced_enable_quic),
                         state = Settings.enableQuic.asMutableState(),
+                        // QUIC only exists in the Cronet engine, so it goes with
+                        // it: there is nothing to turn on while a proxy keeps the
+                        // client on OkHttp.
+                        enabled = !proxyConfigured,
                     )
                 }
                 LaunchedEffect(Unit) {

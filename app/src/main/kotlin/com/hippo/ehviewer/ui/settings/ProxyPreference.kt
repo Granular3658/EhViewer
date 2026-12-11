@@ -27,10 +27,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.i18n.R
+import com.hippo.ehviewer.EhApplication
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.asMutableState
 import com.hippo.ehviewer.ktor.EhProxy
-import com.hippo.ehviewer.ktor.isCronetAvailable
 import com.hippo.ehviewer.ui.showRestartDialog
 import com.hippo.ehviewer.ui.tools.DialogState
 import com.hippo.ehviewer.ui.tools.dialog
@@ -54,14 +54,18 @@ fun ProxyPreference() {
         onClick = {
             scope.launch {
                 // The proxy is read per connection, so it applies without a
-                // restart. What does not is the engine: a proxy rules Cronet
-                // out, so if Cronet is the one in use, saving one has to swap it
-                // for OkHttp, and dropping the proxy swaps it back.
-                val cronet = isCronetAvailable && Settings.enableCronet.value && !EhProxy.isConfigured
-                if (showProxyDialog()) {
-                    val after = isCronetAvailable && Settings.enableCronet.value && !EhProxy.isConfigured
-                    if (cronet != after) showRestartDialog()
-                }
+                // restart. What does not is the engine, and the engine is chosen
+                // once: what has to be compared is the one the running client was
+                // built on against the one the settings ask for now.
+                //
+                // The "now" comes from the dialog's own fields. The preferences are
+                // DataStore-backed and a read right after a write still sees the
+                // snapshot from before it, so asking them here answered about the
+                // proxy as it was before the dialog -- "no change", with Cronet
+                // still in use and the new proxy silently ignored.
+                val wanted = showProxyDialog() ?: return@launch
+                val running = EhApplication.runningOnCronet
+                if (running != null && running != wanted) showRestartDialog()
             }
         },
     )
@@ -97,9 +101,16 @@ private fun proxySummary(type: Int, host: String?, port: Int): String {
     }
 }
 
-/** Returns true when the engine has to change, so that the caller can restart. */
+/**
+ * Asks for a proxy and saves it, answering whether a client built afterwards
+ * would be on Cronet, or null when the dialog was dismissed.
+ *
+ * The answer is worked out from the fields this dialog is holding rather than
+ * from the saved settings: they are DataStore-backed, and a read right after a
+ * write still returns the snapshot from before it.
+ */
 context(_: DialogState)
-private suspend fun showProxyDialog(): Boolean = dialog { cont ->
+private suspend fun showProxyDialog(): Boolean? = dialog { cont ->
     var type by remember(cont) { mutableIntStateOf(Settings.proxyType.value) }
     var host by remember(cont) { mutableStateOf(Settings.proxyIp.value.orEmpty()) }
     var port by remember(cont) {
@@ -116,7 +127,7 @@ private suspend fun showProxyDialog(): Boolean = dialog { cont ->
         EhProxy.TYPE_SOCKS to TYPE_SOCKS_NAME,
     )
     AlertDialog(
-        onDismissRequest = { cont.resume(false) },
+        onDismissRequest = { cont.resume(null) },
         title = { Text(text = stringResource(id = R.string.settings_advanced_proxy)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -195,10 +206,12 @@ private suspend fun showProxyDialog(): Boolean = dialog { cont ->
                             return@TextButton
                         }
                     }
+                    val savedHost = trimmedHost.ifEmpty { null }
+                    val savedPort = parsedPort ?: -1
                     Settings.proxyType.value = type
-                    Settings.proxyIp.value = trimmedHost.ifEmpty { null }
-                    Settings.proxyPort.value = parsedPort ?: -1
-                    cont.resume(true)
+                    Settings.proxyIp.value = savedHost
+                    Settings.proxyPort.value = savedPort
+                    cont.resume(EhApplication.wantsCronet(EhProxy.isConfigured(type, savedHost, savedPort)))
                 },
                 shapes = ButtonDefaults.shapes(),
             ) {
@@ -206,7 +219,7 @@ private suspend fun showProxyDialog(): Boolean = dialog { cont ->
             }
         },
         dismissButton = {
-            TextButton(onClick = { cont.resume(false) }, shapes = ButtonDefaults.shapes()) {
+            TextButton(onClick = { cont.resume(null) }, shapes = ButtonDefaults.shapes()) {
                 Text(text = stringResource(id = android.R.string.cancel))
             }
         },
