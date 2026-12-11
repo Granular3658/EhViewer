@@ -53,6 +53,7 @@ import com.ehviewer.core.util.launch
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadCompletions
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.doGalleryInfoAction
@@ -105,6 +106,9 @@ fun AnimatedVisibilityScope.HistoryScreen(navigator: DestinationsNavigator) = Sc
         onExpandedChange = { searchBarExpanded = it },
         title = title,
         searchFieldHint = hint,
+        // A query the downloads screen wrote with its own qualifiers would find
+        // nothing here, and the reason would not be on screen.
+        historyFilter = { !DownloadCompletions.usesLocalOnly(it) },
         searchBarOffsetY = { searchBarOffsetY },
         trailingIcon = {
             IconButton(

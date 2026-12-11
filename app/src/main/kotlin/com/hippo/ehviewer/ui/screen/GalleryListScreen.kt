@@ -103,6 +103,7 @@ import com.hippo.ehviewer.client.data.ListUrlBuilder.Companion.MODE_WHATS_HOT
 import com.hippo.ehviewer.client.parser.GalleryDetailUrlParser
 import com.hippo.ehviewer.client.parser.GalleryPageUrlParser
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadCompletions
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.awaitSelectDate
@@ -488,6 +489,9 @@ fun AnimatedVisibilityScope.GalleryListScreen(
             }.orEmpty()
         },
         localSearch = false,
+        // The history is shared with the downloads screen, which searches with
+        // qualifiers this page's search -- the site's -- has never heard of.
+        historyFilter = { !DownloadCompletions.usesLocalOnly(it) },
         searchBarOffsetY = { searchBarOffsetY },
         trailingIcon = {
             val sheetState = LocalSideSheetState.current

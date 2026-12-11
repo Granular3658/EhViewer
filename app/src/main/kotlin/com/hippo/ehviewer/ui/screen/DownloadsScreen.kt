@@ -118,6 +118,7 @@ import com.hippo.ehviewer.client.EhTagDatabase
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.download.ArchiveDownloadService
+import com.hippo.ehviewer.download.DownloadCompletions
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.DownloadsFilterMode
@@ -552,6 +553,26 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
             switchLabel(label)
         }
     }
+
+    /** Replaces the word being typed, keeping whatever came before it. */
+    fun complete(word: String, trailing: String = "") {
+        val query = searchFieldState.text.toString()
+        val head = query.substring(0, query.lastIndexOf(' ') + 1)
+        searchFieldState.setTextAndPlaceCursorAtEnd(head + word + trailing)
+    }
+
+    /** A qualifier, offered while its name is being typed: `ti` -> `title:`. */
+    class QualifierSuggestion(override val keyword: String, private val complete: (String) -> Unit) : Suggestion() {
+        override fun onClick() = complete(keyword)
+    }
+
+    /** A whole term, for a qualifier whose values are known: `class:` -> `class:misc`. */
+    class TermSuggestion(override val keyword: String, private val complete: (String) -> Unit) : Suggestion() {
+        // Written the way this screen's search reads it -- `artist:"some artist$"` --
+        // so that a value of two words stays one term and one that is a part of a
+        // longer one does not match it.
+        override fun onClick() = complete("${wrapTagKeyword(keyword)} ")
+    }
     SearchBarScreen(
         onApplySearch = { filterState = filterState.copy(keyword = it) },
         expanded = searchBarExpanded,
@@ -563,12 +584,51 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
         title = title,
         searchFieldHint = hint,
         searchFieldState = searchFieldState,
+        // The search stays in the app, but what is typed into it is the site's
+        // syntax: a suggested tag is inserted as `f:"multiple tails$"`.
+        siteSyntax = true,
         suggestionProvider = { query ->
-            val label = query.substringAfter(LABEL_PREFIX, "")
-            if (label.isEmpty()) {
-                emptyList()
-            } else {
-                EhDB.searchDownloadLabel(label, 10).map(::DownloadLabelSuggestion)
+            // What the word being typed asks for: a qualifier's name, one of the
+            // values a qualifier can take, or -- for a word on its own -- a value
+            // that a qualifier makes explicit. The tags and the namespaces the tag
+            // database knows are offered by the bar itself.
+            val word = query.substringAfterLast(' ')
+            val prefix = DownloadCompletions.prefixOf(word)
+            val rest = if (prefix == null) word else word.drop(prefix.length)
+            val values = when {
+                prefix == null -> emptyList()
+                DownloadCompletions.isClass(prefix) -> EhUtils.categoryNames.filter { it.contains(rest, ignoreCase = true) }
+                DownloadCompletions.isUploader(prefix) -> EhDB.searchDownloadUploader(rest, 10)
+                DownloadCompletions.isArtist(prefix) -> localTagNames(rest, artist = true)
+                DownloadCompletions.isGroup(prefix) -> localTagNames(rest, artist = false)
+                else -> emptyList()
+            }
+            // The labels the drawer groups by, either named by the qualifier or
+            // typed on their own.
+            val labels = when {
+                prefix == null -> if (word.isEmpty()) emptyList() else EhDB.searchDownloadLabel(word, 10)
+                DownloadCompletions.isLabel(prefix) -> EhDB.searchDownloadLabel(rest, 10)
+                else -> emptyList()
+            }
+            buildList {
+                if (prefix == null) {
+                    if (word.isEmpty()) return@buildList
+                    DownloadCompletions.prefixes
+                        .filter { it.startsWith(word, ignoreCase = true) }
+                        .take(12)
+                        .mapTo(this) { QualifierSuggestion(it) { text -> complete(text) } }
+                    // A value said on its own, offered with the qualifier that makes
+                    // it one -- `misc` -> `class:misc`, the way the tag database
+                    // offers `f:maid` for `maid`.
+                    EhUtils.categoryNames
+                        .filter { it.contains(word, ignoreCase = true) }
+                        .take(6)
+                        .mapTo(this) { TermSuggestion(CLASS_PREFIX + it) { text -> complete(text) } }
+                    labels.mapTo(this) { TermSuggestion(LABEL_PREFIX + it) { text -> complete(text) } }
+                } else {
+                    values.mapTo(this) { value -> TermSuggestion(prefix + value) { text -> complete(text) } }
+                    if (DownloadCompletions.isLabel(prefix)) labels.mapTo(this) { DownloadLabelSuggestion(it) }
+                }
             }
         },
         searchBarOffsetY = { searchBarOffsetY },
@@ -877,3 +937,28 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
 }
 
 private const val LABEL_PREFIX = "label:"
+private const val CLASS_PREFIX = "class:"
+
+/**
+ * The names the library already holds for one namespace, for the search bar to
+ * offer while an `artist:` or `group:` term is being typed.
+ *
+ * Artists come from the same table the drawer groups by -- the artists and
+ * cosplayers read out of a downloaded gallery's `ComicInfo.xml` -- and from the
+ * artist tags the site returned, which is all a gallery restored without a network
+ * has. Groups only ever come from those tags: nothing else records one.
+ */
+private fun localTagNames(rest: String, artist: Boolean): List<String> = DownloadManager.downloadInfoList
+    .asSequence()
+    .flatMap { info ->
+        if (artist) {
+            info.artistInfoList.asSequence().map { it.artist } +
+                info.simpleTags.orEmpty().asSequence().mapNotNull { it.substringAfter("artist:", "").ifEmpty { null } }
+        } else {
+            info.simpleTags.orEmpty().asSequence().mapNotNull { it.substringAfter("group:", "").ifEmpty { null } }
+        }
+    }
+    .filter { it.contains(rest, ignoreCase = true) }
+    .distinct()
+    .take(10)
+    .toList()

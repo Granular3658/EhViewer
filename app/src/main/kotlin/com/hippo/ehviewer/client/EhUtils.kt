@@ -112,6 +112,20 @@ object EhUtils {
 
     fun getCategory(type: Int): String = CATEGORY_VALUES.getOrDefault(type, CATEGORY_VALUES[UNKNOWN])!![0]
 
+    /**
+     * Every spelling this category is known by, so that a local `class:` search can
+     * accept `misc`, `artistcg`, `artist cg` and `Artist CG Sets` alike.
+     */
+    fun getCategoryAliases(category: Int): List<String> = CATEGORY_VALUES.getOrDefault(category, CATEGORY_VALUES[UNKNOWN])!!.asList()
+
+    /**
+     * Every category the app knows, named the way it stores them.
+     *
+     * Offered by the downloads search bar when `class:` is being typed; `unknown`
+     * is one of them, because a gallery restored without a network carries it.
+     */
+    val categoryNames: List<String> = CATEGORY_VALUES.keys.map(::getCategory)
+
     fun invCategory(category: Int): Int = category.inv() and ALL_CATEGORY
 
     val mergeColor = { primaryContainer: Color, src: Color ->

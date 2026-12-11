@@ -39,6 +39,19 @@ interface DownloadsDao {
     @Query("SELECT * FROM DOWNLOADS LEFT JOIN DOWNLOAD_DIRNAME USING(GID) ORDER BY TIME DESC")
     suspend fun joinList(): List<DownloadInfo>
 
+    /**
+     * The uploaders this library holds, for the search bar to offer while an
+     * `uploader:` term is being typed. Nothing else keeps a list of them.
+     *
+     * `IFNULL` because the column is nullable and the caller wants strings; a
+     * gallery restored without a network has none.
+     */
+    @Query(
+        "SELECT DISTINCT IFNULL(UPLOADER, '') AS UPLOADER FROM GALLERIES JOIN DOWNLOADS USING(GID) " +
+            "WHERE UPLOADER LIKE :pattern ORDER BY UPLOADER LIMIT :limit",
+    )
+    suspend fun searchUploader(pattern: String, limit: Int): List<String>
+
     @Update
     suspend fun update(downloadInfo: List<DownloadEntity>)
 

@@ -73,6 +73,7 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadCompletions
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.awaitSelectDate
@@ -189,6 +190,9 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
         title = title,
         searchFieldHint = searchBarHint,
         localSearch = urlBuilder.isLocal,
+        // See GalleryListScreen: the downloads screen's own qualifiers are not part
+        // of what this page can search for.
+        historyFilter = { !DownloadCompletions.usesLocalOnly(it) },
         searchBarOffsetY = { searchBarOffsetY },
         trailingIcon = {
             val sheetState = LocalSideSheetState.current

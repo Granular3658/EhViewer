@@ -116,6 +116,17 @@ fun SearchBarScreen(
     searchFieldState: TextFieldState = rememberTextFieldState(),
     suggestionProvider: SuggestionProvider? = null,
     localSearch: Boolean = true,
+    /**
+     * Whether the field's text is the site's query syntax even though the search
+     * stays in the app.
+     *
+     * A tag is then inserted the way the site writes it -- `f:"multiple tails$"`,
+     * quoted and exact, with its namespace -- because that is what the local
+     * search reads. A full-text local search (favorites, history) matches a name
+     * instead and would choke on the qualifiers, so it keeps the bare name.
+     */
+    siteSyntax: Boolean = !localSearch,
+    historyFilter: (String) -> Boolean = { true },
     searchBarOffsetY: () -> Int = { 0 },
     trailingIcon: @Composable () -> Unit = {},
     filter: @Composable (() -> Unit)? = null,
@@ -134,17 +145,20 @@ fun SearchBarScreen(
     ) : Suggestion() {
         override fun onClick() {
             val query = searchFieldState.text.toString()
-            val (index, keyword) = if (localSearch) {
-                query.lastIndexOf(' ') to
-                    "${keyword.substringAfter(':')} "
-            } else {
-                query.lastIndexOfAny(TagTerminators) to
-                    if (keyword.endsWith(':')) keyword else "${wrapTagKeyword(keyword)} "
+            val index = if (localSearch) query.lastIndexOf(' ') else query.lastIndexOfAny(TagTerminators)
+            // A namespace suggestion is `female:` and is inserted as it stands --
+            // `substringAfter(':')` would leave nothing of it at all. A tag is
+            // written the way the field's search reads it: quoted and exact when
+            // that search is the site's syntax, a bare name when it is full text.
+            val inserted = when {
+                keyword.endsWith(':') -> keyword
+                siteSyntax -> "${wrapTagKeyword(keyword)} "
+                else -> "${keyword.substringAfter(':')} "
             }
             val keywords = if (index == -1) {
-                keyword
+                inserted
             } else {
-                "${query.substring(0, index + 1).trimEnd()} $keyword"
+                "${query.substring(0, index + 1).trimEnd()} $inserted"
             }
             searchFieldState.setTextAndPlaceCursorAtEnd(keywords)
         }
@@ -163,7 +177,7 @@ fun SearchBarScreen(
         flow {
             val query = searchFieldState.text.toString()
             suggestionProvider?.run { providerSuggestions(query).forEach { emit(it) } }
-            mSearchDatabase.suggestions(query, 128).forEach { emit(KeywordSuggestion(it)) }
+            mSearchDatabase.suggestions(query, 128).filter(historyFilter).forEach { emit(KeywordSuggestion(it)) }
             val index = if (localSearch) query.lastIndexOf(' ') else query.lastIndexOfAny(TagTerminators)
             val keyword = query.substring(index + 1).trimStart()
             if (keyword.isNotEmpty()) {
@@ -174,7 +188,12 @@ fun SearchBarScreen(
     }
 
     suspend fun updateSuggestions() {
-        mSuggestionList = mergedSuggestionFlow().toList()
+        // One row per keyword. The three sources overlap -- the page's own provider
+        // and the tag database both offer `female:` for `fema`, and a search that
+        // was made before is a tag suggestion too -- and the list is keyed by the
+        // keyword, so a duplicate is not merely a repeated row: it is
+        // `IllegalArgumentException: Key "female:" was already used`.
+        mSuggestionList = mergedSuggestionFlow().toList().distinctBy { it.keyword }
     }
 
     if (expanded) {
@@ -292,7 +311,10 @@ fun SearchBarScreen(
             ) {
                 // Workaround for prepending before the first item
                 item {}
-                items(mSuggestionList, key = { it.keyword.hashCode() * 31 + it.canDelete.hashCode() }) {
+                // Keyed by the keyword, which `updateSuggestions` has made unique.
+                // The hash of it was not: two suggestions can hash alike, and the
+                // value was signed, so `-1228393118` was a key as well.
+                items(mSuggestionList, key = { it.keyword }) {
                     ListItem(
                         supportingContent = it.hint.ifNotNullThen { Text(text = it.hint!!) },
                         leadingContent = it.canOpenDirectly.ifTrueThen {
