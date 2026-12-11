@@ -31,6 +31,7 @@ import com.hippo.ehviewer.EhApplication
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.asMutableState
 import com.hippo.ehviewer.ktor.EhProxy
+import com.hippo.ehviewer.ktor.dropConnections
 import com.hippo.ehviewer.ui.showRestartDialog
 import com.hippo.ehviewer.ui.tools.DialogState
 import com.hippo.ehviewer.ui.tools.dialog
@@ -64,6 +65,12 @@ fun ProxyPreference() {
                 // proxy as it was before the dialog -- "no change", with Cronet
                 // still in use and the new proxy silently ignored.
                 val wanted = showProxyDialog() ?: return@launch
+                // Connections opened under the old setting would keep going the
+                // old way until they timed out: OkHttp asks the selector when it
+                // opens one and reuses a pooled one without asking. Emptied here
+                // rather than in the dialog because closing them is a network
+                // write, which the main thread must not do.
+                dropConnections()
                 val running = EhApplication.runningOnCronet
                 if (running != null && running != wanted) showRestartDialog()
             }
