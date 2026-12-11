@@ -70,6 +70,7 @@ import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.ui.Screen
+import com.hippo.ehviewer.ui.destinations.CookieSignInScreenDestination
 import com.hippo.ehviewer.ui.destinations.WebViewSignInScreenDestination
 import com.hippo.ehviewer.ui.openBrowser
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
@@ -126,7 +127,7 @@ fun AnimatedVisibilityScope.SignInScreen(navigator: DestinationsNavigator) = Scr
                             Text(
                                 """
                                 ${it.displayString()}
-                                ${stringResource(R.string.sign_in_failed_tip, stringResource(R.string.sign_in_via_webview))}
+                                ${stringResource(R.string.sign_in_failed_tip, stringResource(R.string.sign_in_via_webview), stringResource(R.string.sign_in_via_cookies))}
                                 """.trimIndent(),
                             )
                         },
@@ -233,10 +234,7 @@ fun AnimatedVisibilityScope.SignInScreen(navigator: DestinationsNavigator) = Scr
                             )
                         }
                         TextButton(
-                            onClick = {
-                                Settings.gallerySite.value = EhUrl.SITE_E
-                                Settings.needSignIn.value = false
-                            },
+                            onClick = { navigate(CookieSignInScreenDestination) },
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier.weight(1f),
                         ) {
@@ -245,11 +243,28 @@ fun AnimatedVisibilityScope.SignInScreen(navigator: DestinationsNavigator) = Scr
                                     withStyle(
                                         style = SpanStyle(textDecoration = TextDecoration.Underline),
                                     ) {
-                                        append(stringResource(id = R.string.guest_mode))
+                                        append(stringResource(id = R.string.sign_in_via_cookies))
                                     }
                                 },
                             )
                         }
+                    }
+                    TextButton(
+                        onClick = {
+                            Settings.gallerySite.value = EhUrl.SITE_E
+                            Settings.needSignIn.value = false
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
+                        Text(
+                            text = buildAnnotatedString {
+                                withStyle(
+                                    style = SpanStyle(textDecoration = TextDecoration.Underline),
+                                ) {
+                                    append(stringResource(id = R.string.guest_mode))
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -319,10 +334,7 @@ fun AnimatedVisibilityScope.SignInScreen(navigator: DestinationsNavigator) = Scr
                                 )
                             }
                             TextButton(
-                                onClick = {
-                                    Settings.gallerySite.value = EhUrl.SITE_E
-                                    Settings.needSignIn.value = false
-                                },
+                                onClick = { navigate(CookieSignInScreenDestination) },
                                 shapes = ButtonDefaults.shapes(),
                                 modifier = Modifier.padding(horizontal = 4.dp).width(128.dp),
                             ) {
@@ -331,11 +343,29 @@ fun AnimatedVisibilityScope.SignInScreen(navigator: DestinationsNavigator) = Scr
                                         withStyle(
                                             style = SpanStyle(textDecoration = TextDecoration.Underline),
                                         ) {
-                                            append(stringResource(id = R.string.guest_mode))
+                                            append(stringResource(id = R.string.sign_in_via_cookies))
                                         }
                                     },
                                 )
                             }
+                        }
+                        TextButton(
+                            onClick = {
+                                Settings.gallerySite.value = EhUrl.SITE_E
+                                Settings.needSignIn.value = false
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.padding(horizontal = 4.dp).width(128.dp),
+                        ) {
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        style = SpanStyle(textDecoration = TextDecoration.Underline),
+                                    ) {
+                                        append(stringResource(id = R.string.guest_mode))
+                                    }
+                                },
+                            )
                         }
                     }
                 }

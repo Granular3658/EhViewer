@@ -79,6 +79,11 @@
     <string name="sign_in">Sign in</string>
     <string name="register">Register</string>
     <string name="sign_in_via_webview">Sign in via WebView</string>
+    <string name="sign_in_via_cookies">Sign in via cookies</string>
+    <string name="cookie_explain">A cookie is a small piece of data stored in web browser. Google it if you don\'t know what it is or how to get it.\n\nPlease enter special cookies to sign in.</string>
+    <string name="wrong_cookie_warning">It seems that the cookies you entered are wrong. You\'d better check them.</string>
+    <string name="from_clipboard">From clipboard</string>
+    <string name="from_clipboard_error">No cookies found in clipboard.</string>
     <string name="sign_in_first">Please sign in first</string>
     <string name="text_is_empty">Text is empty</string>
     <string name="waring">Warning</string>
@@ -108,9 +113,13 @@
     <string name="error_password_cannot_empty">Password cannot be empty</string>
     <string name="guest_mode">Guest mode</string>
     <string name="sign_in_failed">Sign in failed</string>
-    <string name="sign_in_failed_tip">If this issue continues, try \"%s\".</string>
+    <string name="sign_in_failed_tip">If this issue continues, try \"%1$s\" or \"%2$s\".</string>
     <string name="get_it">Got it</string>
     <string name="cloudflare_bypass_failed">Failed to bypass Cloudflare challenge</string>
+    <string name="cloudflare_verify_hint">Wait for the page below to pass the Cloudflare check. This closes by itself once it has.</string>
+    <string name="cloudflare_verify_action">Verify</string>
+    <string name="account_uid">UID: %1$s</string>
+    <string name="cloudflare_still_blocked">The browser got through the check, but the app's own requests are still being turned away. Try "Sign in via WebView" instead.</string>
     <!-- Gallery List -->
     <string name="gallery_list_search_bar_hint_exhentai">Search ExHentai</string>
     <string name="gallery_list_search_bar_hint_e_hentai">Search E-Hentai</string>

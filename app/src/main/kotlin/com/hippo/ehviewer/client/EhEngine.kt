@@ -26,6 +26,7 @@ import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.network.EhCookieStore
 import com.ehviewer.core.util.logcat
+import com.hippo.ehviewer.EhApplication.Companion.noRedirectKtorClient
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
@@ -69,11 +70,13 @@ import com.hippo.ehviewer.util.ensureSuccess
 import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.request
 import io.ktor.http.Url
+import io.ktor.http.isSuccess
 import io.ktor.util.moveToByteArray
 import io.ktor.utils.io.pool.DirectByteBufferPool
 import io.ktor.utils.io.pool.useInstance
@@ -103,6 +106,9 @@ private const val REQUEST_INTERVAL = 5000L
 
 /** How long the archive list may stall before the dialog gives up and asks the user to retry. */
 private const val ARCHIVE_LIST_SOCKET_TIMEOUT_MILLIS = 5_000L
+
+/** The forum goes through Cloudflare, and the first request after a challenge is slow. */
+private const val PROFILE_TIMEOUT_MILLIS = 30_000L
 
 private val Url.isLogin get() = segments.firstOrNull() == "bounce_login.php"
 
@@ -263,9 +269,31 @@ object EhEngine {
         .fetchUsingAsByteBuffer { if (parse) EventPaneParser.parse(this) else null }
 
     suspend fun getProfile(): ProfileParser.Result {
-        val url = ehRequest(EhUrl.URL_FORUMS).fetchUsingAsByteBuffer(ProfileParser::parseProfileUrl)
-        return ehRequest(url, EhUrl.URL_FORUMS).fetchUsingAsByteBuffer(ProfileParser::parse)
+        // The forum sits behind Cloudflare, and the first request after a
+        // challenge is slow enough to run past the client's 10 second limit.
+        val url = ehRequest(EhUrl.URL_FORUMS) { timeout { requestTimeoutMillis = PROFILE_TIMEOUT_MILLIS } }
+            .fetchUsingAsByteBuffer(ProfileParser::parseProfileUrl)
+        return ehRequest(url, EhUrl.URL_FORUMS) { timeout { requestTimeoutMillis = PROFILE_TIMEOUT_MILLIS } }
+            .fetchUsingAsByteBuffer(ProfileParser::parse)
     }
+
+    /**
+     * Whether the identity cookies in the jar are accepted by the site this app
+     * actually uses.
+     *
+     * The forum is deliberately not asked. It keeps its own session and does not
+     * take the pair the main site goes by -- its index only carries the
+     * `userlinks` block `getProfile()` needs once *it* has a login -- so fetching
+     * a profile there answers a question about the forum, not about this app.
+     * This asks for a page only an account can see and reads the answer off the
+     * status: a guest is redirected away from it.
+     */
+    suspend fun isSignedInOnSite(): Boolean = noRedirectKtorClient
+        .prepareGet(EhUrl.URL_MY_TAGS_E)
+        .execute { response ->
+            if (response.headers["cf-mitigated"] == "challenge") throw CloudflareBypassException()
+            response.status.isSuccess()
+        }
 
     suspend fun getUConfig(gallerySite: Int) {
         val url = EhUrl.getUConfigUrl(gallerySite)

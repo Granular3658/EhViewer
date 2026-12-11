@@ -81,7 +81,9 @@ fun AnimatedVisibilityScope.EhScreen(navigator: DestinationsNavigator) = Screen(
                 val displayName by Settings.displayName.collectAsState()
                 Preference(
                     title = stringResource(id = R.string.account_name),
-                    summary = displayName,
+                    // The forum's profile is where a display name comes from, and it
+                    // is not always reachable; the id always is.
+                    summary = displayName ?: EhCookieStore.getUserId()?.let { stringResource(R.string.account_uid, it) },
                 ) {
                     launch {
                         val cookies = EhCookieStore.getIdentityCookies()

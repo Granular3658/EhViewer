@@ -65,6 +65,11 @@
     <string name="sign_in">登录</string>
     <string name="register">注册</string>
     <string name="sign_in_via_webview">通过网页登录</string>
+    <string name="sign_in_via_cookies">通过 Cookie 登录</string>
+    <string name="cookie_explain">Cookie 是存储在浏览器里的一小块数据。如果您不清楚 Cookie 什么或者怎么获取 Cookie，最好搜索一下。\n\n请输入特定的 Cookie 来登录。</string>
+    <string name="wrong_cookie_warning">看起来您输入的 Cookie 是错误的，最好检查一下。</string>
+    <string name="from_clipboard">从剪贴板导入</string>
+    <string name="from_clipboard_error">未在剪贴板中发现 Cookies。</string>
     <string name="sign_in_first">请先登录</string>
     <string name="text_is_empty">文本为空</string>
     <string name="waring">警告</string>
@@ -94,9 +99,13 @@
     <string name="error_password_cannot_empty">密码不可为空</string>
     <string name="guest_mode">游客模式</string>
     <string name="sign_in_failed">登录失败</string>
-    <string name="sign_in_failed_tip">若持续出错，请尝试“%s”。</string>
+    <string name="sign_in_failed_tip">若持续出错，请尝试“%1$s”或“%2$s”。</string>
     <string name="get_it">知道了</string>
     <string name="cloudflare_bypass_failed">未能绕过 Cloudflare 验证</string>
+    <string name="cloudflare_verify_hint">在下方页面等待 Cloudflare 验证通过，通过后会自动关闭。</string>
+    <string name="cloudflare_verify_action">去验证</string>
+    <string name="account_uid">UID：%1$s</string>
+    <string name="cloudflare_still_blocked">浏览器已经通过验证，但应用自身的请求仍被拦截。请改用“通过网页登录”。</string>
     <!-- Gallery List -->
     <string name="gallery_list_search_bar_hint_exhentai">搜索 ExHentai</string>
     <string name="gallery_list_search_bar_hint_e_hentai">搜索 E-Hentai</string>

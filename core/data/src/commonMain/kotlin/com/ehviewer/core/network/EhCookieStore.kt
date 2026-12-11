@@ -51,6 +51,43 @@ object EhCookieStore : CookiesStorage {
 
     fun isCloudflareBypassed() = manager.getCookies(urlE)?.containsKey("cf_clearance") == true
 
+    /**
+     * Drops the three identity cookies and nothing else. [removeAllCookies] takes
+     * the Cloudflare clearance with it, and that one can only be earned again by
+     * a browser passing the challenge -- so signing out and signing back in with
+     * cookies does not work, while clearing just these does.
+     */
+    fun clearIdentityCookies() {
+        for (name in listOf(KEY_IPB_MEMBER_ID, KEY_IPB_PASS_HASH)) {
+            manager.setCookie(urlE, Cookie(name, "", maxAge = 0, domain = urlE.host, path = "/"))
+        }
+        manager.setCookie(urlEx, Cookie(KEY_IGNEOUS, "", maxAge = 0, domain = urlEx.host, path = "/"))
+    }
+
+    /**
+     * Hands exhentai.org the identity e-hentai.org holds. The two are separate
+     * domains with separate cookie jars, and a pasted pair only lands on the one
+     * it was written for.
+     */
+    fun copyIdentityToEx() {
+        manager.getCookies(urlE).orEmpty().forEach { (name, value) ->
+            if (name == KEY_IPB_MEMBER_ID || name == KEY_IPB_PASS_HASH) {
+                manager.setCookie(urlEx, Cookie(name, value, domain = urlEx.host, path = "/", maxAge = Int.MAX_VALUE))
+            }
+        }
+    }
+
+    /**
+     * Writes one of the identity cookies, as the cookie sign-in screen does. Only
+     * the value is known there, so the domain and a far-future expiry are filled
+     * in here: without them the platform keeps it as a session cookie and drops
+     * it when the process goes away.
+     */
+    fun addIdentityCookie(name: String, value: String, exhentai: Boolean = false) {
+        val url = if (exhentai) urlEx else urlE
+        manager.setCookie(url, Cookie(name, value, domain = url.host, path = "/", maxAge = Int.MAX_VALUE))
+    }
+
     fun flush() = manager.flush()
 
     // See https://github.com/Ehviewer-Overhauled/Ehviewer/issues/873

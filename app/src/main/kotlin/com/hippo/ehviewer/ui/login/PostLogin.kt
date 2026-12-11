@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.ui.login
 
 import arrow.core.Either.Companion.catch
+import com.ehviewer.core.i18n.R
 import com.ehviewer.core.network.EhCookieStore
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.Settings
@@ -12,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import splitties.init.appCtx
 
 suspend fun CoroutineScope.refreshAccountInfo() = catch {
     with(EhEngine.getProfile()) {
@@ -20,6 +22,10 @@ suspend fun CoroutineScope.refreshAccountInfo() = catch {
     }
 }.onLeft {
     logcat(it)
+    // The forum keeps a session of its own and does not take the identity the main
+    // site goes by, so the profile can be out of reach while the account itself is
+    // signed in. Show the one name we do have rather than nothing.
+    Settings.displayName.value = EhCookieStore.getUserId()?.let { appCtx.getString(R.string.account_uid, it) }
 }
 
 @OptIn(DelicateCoroutinesApi::class)
@@ -32,6 +38,10 @@ fun postLogin() = GlobalScope.async(Dispatchers.IO) {
     }.onLeft {
         logcat(it)
     }
+    // exhentai.org is a separate domain with a separate cookie jar, and the pair
+    // that was just written went to e-hentai.org: carry it across so the sad panda
+    // check below is asking about the account rather than about a missing cookie.
+    EhCookieStore.copyIdentityToEx()
 
     // Get cookies for image limits
     launch {
