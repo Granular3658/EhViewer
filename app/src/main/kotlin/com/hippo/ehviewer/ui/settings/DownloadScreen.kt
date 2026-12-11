@@ -393,6 +393,18 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                 entryValueRes = com.hippo.ehviewer.R.array.preload_image_entry_values,
                 state = preloadImage,
             )
+            // A slider, not a menu: the size chosen is the point of this setting,
+            // and a dropdown would hide it until opened. 0 to 256 MB in 8 MB
+            // steps -- a page of a share is ten to twenty megabytes, so this is
+            // "a few pages ahead" at the top and off at the bottom.
+            IntSliderPreference(
+                minValue = 0,
+                maxValue = 256,
+                step = 31,
+                title = stringResource(id = R.string.settings_download_smb_readahead),
+                summary = stringResource(id = R.string.settings_download_smb_readahead_summary),
+                pref = Settings.smbReadahead,
+            )
             SwitchPreference(
                 title = stringResource(id = R.string.settings_download_download_origin_image),
                 summary = stringResource(id = R.string.settings_download_download_origin_image_summary),

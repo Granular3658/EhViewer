@@ -336,6 +336,19 @@ pub fn smbSetCacheLimitMb(mut env: JNIEnv, _: JClass, mb: jint) {
     }
 }
 
+/// How far past the reader the next windows are fetched, in mebibytes.
+///
+/// Only the cached reader has windows to fetch ahead into, so a build without
+/// the cache has nothing to set.
+#[jni_fn("com.hippo.ehviewer.jni.SmbKt")]
+pub fn smbSetReadaheadMb(mut env: JNIEnv, _: JClass, mb: jint) {
+    let _ = &mut env;
+    #[cfg(feature = "android-26")]
+    {
+        crate::smb_cache::set_readahead_mb(mb.max(0) as u64);
+    }
+}
+
 /// Drop everything the SMB cache is holding.
 #[jni_fn("com.hippo.ehviewer.jni.SmbKt")]
 pub fn smbClearCache(mut env: JNIEnv, _: JClass) {

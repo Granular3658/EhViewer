@@ -117,6 +117,7 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
         // only exists in builds with the android-26 feature, so swallow a missing-link
         // error the same way the provider's fallback path does.
         runCatching { SmbRepository.setCacheLimitMb(Settings.smbCacheSize.value) }
+        runCatching { SmbRepository.setReadaheadMb(Settings.smbReadahead.value) }
         // Keep the cap in sync while the app runs. This belongs here rather than
         // in the settings screen: a LaunchedEffect there only lives while that
         // screen is composed, and it used to sit inside the Cronet branch, so on
@@ -124,6 +125,11 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
         launch {
             Settings.smbCacheSize.changesFlow().collect {
                 runCatching { SmbRepository.setCacheLimitMb(Settings.smbCacheSize.value) }
+            }
+        }
+        launch {
+            Settings.smbReadahead.changesFlow().collect {
+                runCatching { SmbRepository.setReadaheadMb(Settings.smbReadahead.value) }
             }
         }
         launch {

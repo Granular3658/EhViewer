@@ -16,6 +16,7 @@ import com.hippo.ehviewer.jni.smbReadAll
 import com.hippo.ehviewer.jni.smbRelease
 import com.hippo.ehviewer.jni.smbRename
 import com.hippo.ehviewer.jni.smbSetCacheLimitMb
+import com.hippo.ehviewer.jni.smbSetReadaheadMb
 import com.hippo.ehviewer.jni.smbShares
 import com.hippo.ehviewer.jni.smbStat
 import com.hippo.ehviewer.jni.smbStatMany
@@ -304,6 +305,9 @@ object SmbRepository {
 
     /** Configure the SMB in-memory cache cap, in MiB. */
     fun setCacheLimitMb(mb: Int) = smbSetCacheLimitMb(mb)
+
+    /** Configure how far ahead of the reader the window cache fetches, in MiB. */
+    fun setReadaheadMb(mb: Int) = smbSetReadaheadMb(mb)
 
     /** Drop everything the SMB cache is holding. */
     fun clearCache() = smbClearCache()

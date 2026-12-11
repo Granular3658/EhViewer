@@ -35,6 +35,8 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// (host, port, share, sub, user, domain, pass, size) — `size` is part of the
 /// key so a changed file is re-fetched rather than served stale.
@@ -117,6 +119,8 @@ struct Cache {
     window_by_id: HashMap<u64, Window>,
     /// Size per open handle, resolved once so a window can be keyed by file.
     sizes: HashMap<u64, u64>,
+    /// Where the reader has stopped in a file, and what is to be fetched next.
+    readahead: HashMap<Key, Readahead>,
     lru: Vec<u64>,
     total: u64,
 }
@@ -125,7 +129,18 @@ static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn cache() -> &'static Mutex<Cache> {
-    CACHE.get_or_init(|| Mutex::new(Cache { by_id: HashMap::new(), by_key: HashMap::new(), windows: HashMap::new(), window_by_id: HashMap::new(), sizes: HashMap::new(), lru: Vec::new(), total: 0 }))
+    CACHE.get_or_init(|| {
+        Mutex::new(Cache {
+            by_id: HashMap::new(),
+            by_key: HashMap::new(),
+            windows: HashMap::new(),
+            window_by_id: HashMap::new(),
+            sizes: HashMap::new(),
+            readahead: HashMap::new(),
+            lru: Vec::new(),
+            total: 0,
+        })
+    })
 }
 
 /// Cap on the unpinned (evictable) tail, in bytes. Configurable at runtime via
@@ -139,6 +154,156 @@ static MAX_BYTES: AtomicU64 = AtomicU64::new(256 * 1024 * 1024);
 pub fn set_cache_limit_mb(mb: u64) {
     let bytes = mb.saturating_mul(1024 * 1024);
     MAX_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// How far past the reader the next windows are fetched, in bytes. Zero is off.
+///
+/// A window is one round trip, and on a wide-area link that round trip is the
+/// whole of the wait for a page: the bytes are already compressed, so nothing
+/// but the wire stands between the reader and the image. Fetching the windows
+/// after the one the reader asked for moves that wait off the next page turn,
+/// which is the only place it can be hidden.
+static READAHEAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Set the readahead window in mebibytes. Zero turns it off.
+pub fn set_readahead_mb(mb: u64) {
+    READAHEAD_BYTES.store(mb.saturating_mul(1024 * 1024), Ordering::Relaxed);
+}
+
+/// A file the reader has stopped in, and how much of it is to be fetched next.
+struct Readahead {
+    /// The file's own target, so the fetch can open a handle of its own.
+    file: Target,
+    /// The window to stop at, exclusive.
+    target: u64,
+    /// The window the fetch has reached, exclusive. It never goes back: what the
+    /// reader has passed is either read already or skipped by a seek.
+    upto: u64,
+    /// When the reader last touched the file; a fetch waits for it to go quiet.
+    idle_since: Instant,
+    /// Whether the fetch holds this file right now.
+    running: bool,
+}
+
+/// How long the reader has to be quiet before the next windows are fetched.
+///
+/// A fetch started while the reader is still walking the file races it window
+/// for window: both miss the same one, both request it, and one of the two round
+/// trips is wasted. Waiting for the walk to end costs nothing -- the bytes are
+/// for the page after this one -- and it is what keeps a burst of block reads
+/// from starting a fetch the read itself is about to make redundant.
+const READAHEAD_QUIET: Duration = Duration::from_millis(150);
+
+/// How often a quiet file is looked at.
+const READAHEAD_TICK: Duration = Duration::from_millis(50);
+
+/// Record where the reader got to, and let the fetcher pick the file up once it
+/// goes quiet.
+fn maybe_readahead(handle: u64, key: &Key, end_offset: u64) {
+    // Half the cache at most: a readahead that fills it would only evict the
+    // pages the reader has just read, and going back to them would then cost the
+    // round trips this is meant to save.
+    let bytes = READAHEAD_BYTES.load(Ordering::Relaxed).min(MAX_BYTES.load(Ordering::Relaxed) / 2);
+    if bytes == 0 {
+        return;
+    }
+    let size = key.7;
+    let first = end_offset.div_ceil(WINDOW);
+    let last = size.div_ceil(WINDOW).min(first.saturating_add((bytes / WINDOW).max(1)));
+    let mut guard = cache().lock().unwrap();
+    if let Some(state) = guard.readahead.get_mut(key) {
+        // A seek may have jumped past what was fetched: what it skipped is not
+        // worth reading, so the fetch continues from where the reader is.
+        if state.upto < first {
+            state.upto = first;
+        }
+        if state.target < last {
+            state.target = last;
+        }
+        state.idle_since = Instant::now();
+        return;
+    }
+    if last <= first {
+        return;
+    }
+    let Some(file) = smb::target_of(handle) else { return };
+    guard.readahead.insert(key.clone(), Readahead { file, target: last, upto: first, idle_since: Instant::now(), running: false });
+    drop(guard);
+    start_fetcher();
+}
+
+fn start_fetcher() {
+    static FETCHER: OnceLock<()> = OnceLock::new();
+    FETCHER.get_or_init(|| {
+        if let Err(err) = thread::Builder::new().name("smb-readahead".to_owned()).spawn(fetch_loop) {
+            log::warn!(target: "smb_cache", "cannot start the readahead thread: {err}");
+        }
+    });
+}
+
+fn fetch_loop() {
+    loop {
+        thread::sleep(READAHEAD_TICK);
+        let job = {
+            let mut guard = cache().lock().unwrap();
+            let now = Instant::now();
+            let mut job = None;
+            for (key, state) in guard.readahead.iter_mut() {
+                if !state.running && state.upto < state.target && now.duration_since(state.idle_since) >= READAHEAD_QUIET {
+                    state.running = true;
+                    job = Some((key.clone(), state.file.clone()));
+                    break;
+                }
+            }
+            job
+        };
+        let Some((key, file)) = job else { continue };
+        fetch(&key, &file);
+        if let Some(state) = cache().lock().unwrap().readahead.get_mut(&key) {
+            state.running = false;
+        }
+    }
+}
+
+/// Fetch the windows the reader has not reached yet, on a handle of its own.
+///
+/// Reads on a handle are serialised, so the fetch cannot borrow the reader's: a
+/// window queued behind the page the reader is waiting for would cost more than
+/// the one it saves. A second handle to the same file is cheap -- the session and
+/// the tree are already open -- and it is what lets the two go at once.
+fn fetch(key: &Key, file: &Target) {
+    let Ok((handle, _)) = smb::open(file) else { return };
+    loop {
+        let (from, to) = match cache().lock().unwrap().readahead.get(key) {
+            Some(state) if state.upto < state.target => (state.upto, state.target),
+            _ => (0, 0),
+        };
+        if from >= to {
+            break;
+        }
+        let mut stop = false;
+        for index in from..to {
+            // An empty window is the end of the file and an error means the
+            // share is not answering; either way this burst is over.
+            match window(key, handle, index) {
+                Ok(bytes) if !bytes.is_empty() => {}
+                _ => {
+                    stop = true;
+                    break;
+                }
+            }
+            if let Some(state) = cache().lock().unwrap().readahead.get_mut(key) {
+                state.upto = state.upto.max(index + 1);
+            }
+        }
+        if stop {
+            if let Some(state) = cache().lock().unwrap().readahead.get_mut(key) {
+                state.upto = state.target;
+            }
+            break;
+        }
+    }
+    let _ = smb::close(handle);
 }
 
 /// Move `id` to the newest end of the eviction list.
@@ -254,6 +419,7 @@ pub fn read_window(handle: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
         out.extend_from_slice(&bytes[from..from + take]);
         pos += take as u64;
     }
+    maybe_readahead(handle, &key, end);
     Ok(out)
 }
 
@@ -354,7 +520,7 @@ pub fn forget_handle(handle: u64) {
 /// costing CPU.
 pub fn clear() {
     let mut guard = cache().lock().unwrap();
-    let Cache { by_id, by_key, windows, window_by_id, sizes, lru, total } = &mut *guard;
+    let Cache { by_id, by_key, windows, window_by_id, sizes, readahead, lru, total } = &mut *guard;
     // A pinned region is still being read from. A memfd survived this because
     // the kernel keeps the inode alive while any descriptor refers to it, but a
     // private allocation goes the moment it is freed -- so dropping it here
@@ -367,6 +533,7 @@ pub fn clear() {
     windows.clear();
     window_by_id.clear();
     sizes.clear();
+    readahead.clear();
     lru.retain(|id| by_id.contains_key(id));
     *total = by_id.values().map(|entry| entry.size).sum();
 }
@@ -413,6 +580,10 @@ pub fn forget_path(host: &str, port: u16, share: &str, sub: &str) {
         let dropped: Vec<u64> = windows.into_iter().chain(regions).collect();
         guard.lru.retain(|id| !dropped.contains(id));
     }
+
+    // Nothing more is to be fetched for a path that has been let go: the reader
+    // that was walking it has closed.
+    guard.readahead.retain(|key, _| !matches(key));
 }
 
 /// Fetch a remote file into an in-memory region and return a pointer to its

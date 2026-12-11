@@ -168,6 +168,13 @@ object Settings : DataStorePreferences(null) {
     // SMB file cache may retain; too large can OOM. Wired into the Rust LRU cap.
     val smbCacheSize = intPref("smb_cache_size_mb_2", 256)
 
+    // How far ahead of the reader the SMB window cache fetches, in MiB. It buys
+    // nothing on a LAN -- a window is a few milliseconds there -- but on a share
+    // reached over the internet it is the difference between waiting for a page
+    // and finding it already here. Bounded by half the cache above, so it cannot
+    // evict what the reader has just read.
+    val smbReadahead = intPref("smb_readahead_mb", 32)
+
     // Drop the SMB cache when the last gallery using it closes. Matches what the
     // bitmap cache does, which is the behaviour long-time users expect.
     val smbCacheClearOnExit = boolPref("smb_cache_clear_on_exit", true)

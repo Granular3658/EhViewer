@@ -185,6 +185,9 @@ external fun smbDirectBuffer(ptr: Long, size: Long): java.nio.ByteBuffer?
 
 /** Configure the SMB in-memory cache cap, in MiB. */
 external fun smbSetCacheLimitMb(mb: Int)
+
+/** Configure how far ahead of the reader the SMB window cache fetches, in MiB. */
+external fun smbSetReadaheadMb(mb: Int)
 external fun smbClearCache()
 
 /**
