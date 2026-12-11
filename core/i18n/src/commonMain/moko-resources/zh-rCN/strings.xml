@@ -444,6 +444,15 @@
     <string name="settings_advanced_dwarfs_compression_level_summary">zstd 等级 %1$d。越高镜像越小、写入越慢，默认 3。</string>
     <string name="settings_advanced_app_language_title">App 界面语言</string>
     <string name="settings_advanced_enable_quic">QUIC 支持</string>
+    <string name="settings_advanced_proxy">代理</string>
+    <string name="settings_advanced_proxy_summary_1">%1$s %2$s:%3$d</string>
+    <string name="settings_advanced_proxy_summary_2">%1$s</string>
+    <string name="proxy_type_name">代理类型</string>
+    <string name="proxy_direct">直接连接</string>
+    <string name="proxy_system">系统代理</string>
+    <string name="proxy_host_or_ip">主机或 IP</string>
+    <string name="proxy_port">端口</string>
+    <string name="proxy_invalid_port">无效的端口</string>
     <string name="settings_advanced_hardware_bitmap_threshold">硬件位图（性能更好）阈值</string>
     <string name="settings_advanced_hardware_bitmap_threshold_summary">若长图无法加载请尝试减小此项</string>
     <string name="settings_advanced_export_data">导出数据</string>

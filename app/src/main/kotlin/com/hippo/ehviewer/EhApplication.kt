@@ -64,6 +64,7 @@ import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.ktbuilder.diskCache
 import com.hippo.ehviewer.ktbuilder.imageLoader
 import com.hippo.ehviewer.ktor.Cronet
+import com.hippo.ehviewer.ktor.EhProxy
 import com.hippo.ehviewer.ktor.configureClient
 import com.hippo.ehviewer.ktor.configureCommon
 import com.hippo.ehviewer.ktor.isCronetAvailable
@@ -257,7 +258,10 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
             private set
 
         val ktorClient by lazy {
-            if (isCronetAvailable && Settings.enableCronet.value) {
+            // A configured proxy rules Cronet out: its HTTP proxy API is not what
+            // we use, and it cannot do SOCKS at all. OkHttp can do both, at the
+            // cost of QUIC, which only Cronet has.
+            if (isCronetAvailable && Settings.enableCronet.value && !EhProxy.isConfigured) {
                 HttpClient(Cronet) {
                     engine { configureClient(Settings.enableQuic.value) }
                     configureCommon()

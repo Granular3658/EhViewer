@@ -16,6 +16,7 @@ import com.ehviewer.core.preferences.edit
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.download.DownloadsFilterMode
 import com.hippo.ehviewer.download.SortMode
+import com.hippo.ehviewer.ktor.EhProxy
 import eu.kanade.tachiyomi.ui.reader.setting.OrientationType
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingModeType
 import java.util.Locale
@@ -198,6 +199,12 @@ object Settings : DataStorePreferences(null) {
     val dwarfsCompressionLevel = intPref("dwarfs_compression_level", 3)
     val enableCronet = boolPref("enable_cronet", true)
     val enableQuic = boolPref("enable_quic", true)
+
+    // The in-app proxy, as it was before 53bbabab75 dropped it. 系统代理 keeps
+    // OkHttp's own selector, so an unset host and port are what that needs.
+    val proxyType = intPref("proxy_type", EhProxy.TYPE_SYSTEM)
+    val proxyIp = stringOrNullPref("proxy_ip")
+    val proxyPort = intPref("proxy_port", -1)
     val hardwareBitmapThreshold = intPref("hardware_bitmap_threshold", 16384)
     val preloadThumbAggressively = boolPref("preload_thumb_aggressively", false)
     val animateItems = boolPref("animate_items", true)

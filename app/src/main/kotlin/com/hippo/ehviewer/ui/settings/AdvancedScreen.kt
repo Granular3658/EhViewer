@@ -231,6 +231,7 @@ fun AnimatedVisibilityScope.AdvancedScreen(navigator: DestinationsNavigator) = S
                 title = { Text(stringResource(id = R.string.settings_advanced_app_language_title)) },
                 summary = { Text(languages[currentLanguage].orEmpty()) },
             )
+            ProxyPreference()
             if (isCronetAvailable) {
                 val enableCronet = Settings.enableCronet.asMutableState()
                 SwitchPreference(
