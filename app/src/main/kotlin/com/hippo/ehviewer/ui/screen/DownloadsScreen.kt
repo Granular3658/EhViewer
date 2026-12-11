@@ -668,6 +668,12 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                     horizontalArrangement = Arrangement.spacedBy(gridInterval),
                 ) {
                     items(list, key = { it.gid }) { info ->
+                        // A gallery row rewritten while this list is up -- the
+                        // detail of a gallery restored without a network, fetched
+                        // the first time it is opened -- reaches this entry, and
+                        // this is what redraws that one card for it. Only this
+                        // item, and nothing about the list is rebuilt.
+                        DownloadManager.collectInfoRevision(info.gid)
                         GalleryInfoGridItem(
                             onClick = ::onItemClick.partially1(info),
                             onLongClick = { navigate(info.galleryInfo.asDst()) },
@@ -685,6 +691,9 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                     verticalArrangement = Arrangement.spacedBy(dimensionResource(com.hippo.ehviewer.R.dimen.gallery_list_interval)),
                 ) {
                     items(list, key = { it.gid }) { info ->
+                        // See the grid above: one card redraws when its gallery row
+                        // is rewritten, and the list is left alone.
+                        DownloadManager.collectInfoRevision(info.gid)
                         val checked = info.gid in checkedInfoMap
                         val source = if (showSource) info.downloadDir?.parent?.let(::downloadSourceLabel) else null
                         CheckableItem(

@@ -34,6 +34,7 @@ import com.ehviewer.core.data.model.asEntity
 import com.ehviewer.core.database.model.DownloadArtist
 import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.database.model.DownloadLabel
+import com.ehviewer.core.database.model.GalleryEntity
 import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.find
 import com.ehviewer.core.files.isDirectory
@@ -114,6 +115,16 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
 
     private val mutableNotifyFlow = MutableSharedFlow<DownloadInfo>(extraBufferCapacity = 1)
     val notifyFlow = mutableNotifyFlow.asSharedFlow()
+
+    /**
+     * How many times the gallery row behind each entry has been rewritten.
+     *
+     * See [onGalleryInfoWritten] and [collectInfoRevision]. A plain map, not a
+     * snapshot state: this object is built on a worker thread, and a snapshot
+     * state created there cannot be read by a composition that already started.
+     * The reads go through [notifyFlow] instead.
+     */
+    private val infoRevision = ConcurrentHashMap<Long, Int>()
 
     private val mutex = Mutex()
 
@@ -293,6 +304,21 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         notifyFlow.transform { if (it.gid == gid) emit(containDownloadInfo(gid)) }
     }.collectAsState(containDownloadInfo(gid))
 
+    /**
+     * A number that changes when the gallery row behind this entry is rewritten.
+     *
+     * The card draws the row's columns -- category, uploader, rating, pages --
+     * straight out of the entry, and none of them is snapshot state, so a copy
+     * into the entry ([onGalleryInfoWritten]) redraws nothing by itself. Reading
+     * this where the entry is drawn is what makes the copy reach the one card it
+     * belongs to; the list is not rebuilt for it.
+     */
+    @Stable
+    @Composable
+    fun collectInfoRevision(gid: Long): Int = remember {
+        notifyFlow.transform { if (it.gid == gid) emit(infoRevision[gid] ?: 0) }
+    }.collectAsState(infoRevision[gid] ?: 0).value
+
     @Stable
     @Composable
     inline fun <T> updatedDownloadInfo(info: DownloadInfo, crossinline transform: @DisallowComposableCalls DownloadInfo.() -> T): T = remember {
@@ -385,6 +411,46 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         // Notify
         mutableNotifyFlow.emit(info)
         return true
+    }
+
+    /**
+     * Copies a gallery row that was just written into the entry this list holds.
+     *
+     * The entries are read from the database once, when this object is built, and
+     * drawn from memory after that. A row written later -- the detail of a gallery
+     * restored without a network, fetched the first time it is opened -- reached
+     * the database and nothing else, so the list kept showing what the restore
+     * left: an unknown category, no uploader, the page count off the marker. It
+     * looked current again only after a restart, which is the one thing that reads
+     * these entries from the database again.
+     *
+     * Copied into the entity the entry already holds, not swapped for the new one:
+     * `DownloadInfo` implements `GalleryInfo` by delegating to that object, and the
+     * delegation is bound when the entry is constructed, so a swap would leave
+     * every reader on the old values.
+     */
+    suspend fun onGalleryInfoWritten(galleryInfo: GalleryEntity) {
+        val info = mAllInfoMap[galleryInfo.gid] ?: return
+        val target = info.galleryInfo
+        // A download's own writes pass the entity the list already holds; only a
+        // row that came from somewhere else -- the site, another screen -- has
+        // anything to copy.
+        if (target === galleryInfo) return
+        target.token = galleryInfo.token
+        target.title = galleryInfo.title
+        target.titleJpn = galleryInfo.titleJpn
+        target.thumbKey = galleryInfo.thumbKey
+        target.category = galleryInfo.category
+        target.posted = galleryInfo.posted
+        target.uploader = galleryInfo.uploader
+        target.rating = galleryInfo.rating
+        target.simpleTags = galleryInfo.simpleTags
+        target.pages = galleryInfo.pages
+        target.simpleLanguage = galleryInfo.simpleLanguage
+        target.favoriteSlot = galleryInfo.favoriteSlot
+        // `gid` is the key the entry was found by, so the two already agree.
+        infoRevision.merge(galleryInfo.gid, 1, Int::plus)
+        mutableNotifyFlow.emit(info)
     }
 
     /**

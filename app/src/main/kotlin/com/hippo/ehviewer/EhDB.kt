@@ -49,6 +49,12 @@ object EhDB {
 
     suspend fun putGalleryInfo(galleryInfo: GalleryEntity) {
         db.galleryDao().upsert(galleryInfo)
+        // The downloads screen draws its entries from memory, and those were read
+        // once, when the manager was built: a row written here -- a detail fetched
+        // for a gallery restored without a network, a favorite toggled elsewhere --
+        // has to reach them too, or the list keeps the values the restore left
+        // until the process restarts.
+        DownloadManager.onGalleryInfoWritten(galleryInfo)
     }
 
     private suspend fun deleteGalleryInfo(galleryInfo: GalleryEntity) {
@@ -177,6 +183,9 @@ object EhDB {
     }
 
     suspend fun searchDownloadLabel(keyword: String, limit: Int) = db.downloadLabelDao().search("%$keyword%", limit)
+
+    /** The uploaders this library holds, for the search bar's `uploader:` term. */
+    suspend fun searchDownloadUploader(keyword: String, limit: Int) = db.downloadsDao().searchUploader("%$keyword%", limit)
 
     suspend fun putDownloadArtist(gid: Long, artists: List<DownloadArtist>) {
         if (artists.isNotEmpty()) {
