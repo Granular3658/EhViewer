@@ -649,7 +649,10 @@ suspend fun awaitSelectItemWithCheckBox(
     selected: Int = -1,
     initialChecked: Boolean = false,
 ): Pair<Int, Boolean> = showNoButton {
-    var checked by remember { mutableStateOf(initialChecked) }
+    // Keyed by this continuation: two of these dialogs opened in a row occupy
+    // the same composition slot, and the first one's tick would otherwise still
+    // be set when the second opens.
+    var checked by remember(this) { mutableStateOf(initialChecked) }
     Column(modifier = Modifier.padding(vertical = 8.dp)) {
         Text(
             text = stringResource(id = title),
