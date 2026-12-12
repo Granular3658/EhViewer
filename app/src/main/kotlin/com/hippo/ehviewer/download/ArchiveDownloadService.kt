@@ -10,7 +10,6 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.format.Formatter
-import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -83,7 +82,6 @@ import okio.Path
  * downloader's way.
  */
 class ArchiveDownloadService : Service(), CoroutineScope {
-    private val tag = "ArchiveDownloadService"
 
     override val coroutineContext = Dispatchers.IO + SupervisorJob()
 
@@ -280,7 +278,6 @@ class ArchiveDownloadService : Service(), CoroutineScope {
             val existing = SpiderDen(request.galleryDetail).apply { initDownloadDir() }
                 .downloadDir?.findArchive(gid)
             if (existing != null) {
-                Log.d(tag, "archive $gid: already have ${existing.name}, not asking the archiver")
                 DownloadManager.markArchiveDownloaded(gid, request.galleryDetail.pages)
                 finish(gid, message = getString(R.string.archive_download_exists))
                 return
@@ -353,7 +350,6 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                 socketTimeoutMillis = 60_000
             }
         }.execute { response ->
-            Log.d(tag, "archive $gid: ${response.status}, length=${response.contentLength()}")
             response.status.ensureSuccess()
             val total = response.contentLength() ?: 0L
             notify(gid, progressText(0, total, 0), 0, total)

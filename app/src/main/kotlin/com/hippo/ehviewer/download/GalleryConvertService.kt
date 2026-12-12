@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.text.format.Formatter
-import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -49,7 +48,6 @@ import kotlinx.coroutines.launch
  * is one the reader has to choose between, and it always chooses the same one.
  */
 class GalleryConvertService : Service(), CoroutineScope {
-    private val tag = "GalleryConvertService"
 
     override val coroutineContext = Dispatchers.IO + SupervisorJob()
 
@@ -184,7 +182,6 @@ class GalleryConvertService : Service(), CoroutineScope {
                 // loose is nothing to do.
                 val directory = info?.let { resolveDownloadDirSuspending(download.location, it.downloadDirname()) }
                 if (directory == null || request.format == Settings.ARCHIVE_OFF) {
-                    Log.d(tag, "convert ${request.gid}: nothing to pack")
                     skipped++
                     return
                 }
@@ -199,7 +196,6 @@ class GalleryConvertService : Service(), CoroutineScope {
                 }
                 result = packed.packedBytes to packed.size
                 converted++
-                Log.d(tag, "convert ${request.gid}: packed the pages in ${directory.name}")
                 return
             }
             // Loose pages are not a file to write onto, so there is nothing to
@@ -208,7 +204,6 @@ class GalleryConvertService : Service(), CoroutineScope {
             if (request.format != Settings.ARCHIVE_OFF) {
                 val target = archive.parent!! / (archive.name.substringBeforeLast('.', archive.name) + archiveSuffixOf(request.format))
                 if (target == archive) {
-                    Log.d(tag, "convert ${request.gid}: already ${archive.name}")
                     skipped++
                     return
                 }
@@ -228,7 +223,6 @@ class GalleryConvertService : Service(), CoroutineScope {
             // duplicate now.
             runCatching { archive.delete() }.onFailure { logcat(it) }
             converted++
-            Log.d(tag, "convert ${request.gid}: ${archive.name} done")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

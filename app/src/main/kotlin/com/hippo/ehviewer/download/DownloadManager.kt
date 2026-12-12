@@ -1448,11 +1448,6 @@ fun resolveDownloadDir(location: String?, dirname: String): Path = recordedLocat
  * into "read this one online".
  */
 suspend fun resolveDownloadDirSuspending(location: String?, dirname: String): Path? {
-    val started = SystemClock.elapsedRealtime()
-    recordedLocationPath(location)?.let { it / dirname }?.takeIf { it.isDirectory }?.let { dir ->
-        logcat("SpiderDen") { "resolve $dirname: recorded $dir in ${SystemClock.elapsedRealtime() - started}ms" }
-        return dir
-    }
     val candidates = writableDownloadLocations.filter { it.toString() != location }
     if (candidates.isEmpty()) return null
     val gid = dirname.substringBefore('-').toLongOrNull()
@@ -1474,11 +1469,7 @@ suspend fun resolveDownloadDirSuspending(location: String?, dirname: String): Pa
             jobs.joinAll()
             winner.complete(null)
         }
-        val found = winner.await()
-        logcat("SpiderDen") {
-            "resolve $dirname: ${candidates.size} locations searched, got $found in ${SystemClock.elapsedRealtime() - started}ms"
-        }
-        return found
+        return winner.await()
     } finally {
         racers.cancel()
     }

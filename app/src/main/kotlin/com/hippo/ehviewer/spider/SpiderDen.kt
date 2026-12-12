@@ -15,7 +15,6 @@
  */
 package com.hippo.ehviewer.spider
 
-import android.os.SystemClock
 import android.webkit.MimeTypeMap
 import arrow.fx.coroutines.autoCloseable
 import arrow.fx.coroutines.closeable
@@ -118,15 +117,11 @@ class SpiderDen(val info: GalleryInfo) {
 
     @Synchronized
     private fun fileCache(): MutableMap<String, Path> = fileCache ?: run {
-        val started = SystemClock.elapsedRealtime()
         val map = listOfNotNull(tempDownloadDir, downloadDir)
             .map(Path::list)
             .flatten()
             .associateBy { it.name }
             .toMutableMap()
-        // A listing that comes back empty is what a page lookup misses on, and it is
-        // indistinguishable from a gallery that really has nothing in it.
-        logcat("SpiderDen") { "listing $downloadDir: ${map.size} entries in ${SystemClock.elapsedRealtime() - started}ms" }
         map.also { fileCache = it }
     }
 
