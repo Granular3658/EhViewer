@@ -78,6 +78,7 @@ import com.hippo.ehviewer.util.CrashHandler
 import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.util.OSUtils
+import com.hippo.ehviewer.webview.WebViewProxy
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +116,12 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
         CrashHandler.install()
         super.onCreate()
         System.loadLibrary("ehviewer")
+        // The WebView's proxy override belongs to the process, so it is gone by
+        // the time the next start gets here: written from the saved setting every
+        // time, before any WebView exists. Signing in through a WebView that
+        // leaves by a different route than the client is what leaves the account
+        // name unfetchable -- see `WebViewProxy`.
+        WebViewProxy.apply()
         // Push the SMB in-memory (memfd) cache cap into the Rust LRU. The symbol
         // only exists in builds with the android-26 feature, so swallow a missing-link
         // error the same way the provider's fallback path does.

@@ -35,6 +35,7 @@ import com.hippo.ehviewer.ktor.dropConnections
 import com.hippo.ehviewer.ui.showRestartDialog
 import com.hippo.ehviewer.ui.tools.DialogState
 import com.hippo.ehviewer.ui.tools.dialog
+import com.hippo.ehviewer.webview.WebViewProxy
 import kotlin.coroutines.resume
 import kotlinx.coroutines.launch
 
@@ -218,6 +219,11 @@ private suspend fun showProxyDialog(): Boolean? = dialog { cont ->
                     Settings.proxyType.value = type
                     Settings.proxyIp.value = savedHost
                     Settings.proxyPort.value = savedPort
+                    // The WebView has to leave by the same route, or the clearance
+                    // it earns is useless to the client. Handed the values just
+                    // saved: reading them back here would see the snapshot from
+                    // before the write.
+                    WebViewProxy.apply(type, savedHost, savedPort)
                     cont.resume(EhApplication.wantsCronet(EhProxy.isConfigured(type, savedHost, savedPort)))
                 },
                 shapes = ButtonDefaults.shapes(),
