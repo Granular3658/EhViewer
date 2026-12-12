@@ -1448,6 +1448,12 @@ fun resolveDownloadDir(location: String?, dirname: String): Path = recordedLocat
  * into "read this one online".
  */
 suspend fun resolveDownloadDirSuspending(location: String?, dirname: String): Path? {
+    // The recorded location first, and without a round trip to the others: it is
+    // where the gallery was written, and it is usually the same share the caller
+    // is already talking to. Falling straight through to the race below is what
+    // turned every SMB gallery into a `STATUS_OBJECT_NAME_NOT_FOUND` and a page
+    // that never loads.
+    recordedLocationPath(location)?.let { it / dirname }?.takeIf { it.isDirectory }?.let { return it }
     val candidates = writableDownloadLocations.filter { it.toString() != location }
     if (candidates.isEmpty()) return null
     val gid = dirname.substringBefore('-').toLongOrNull()
