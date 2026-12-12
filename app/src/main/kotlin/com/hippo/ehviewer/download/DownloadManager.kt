@@ -1500,8 +1500,24 @@ private suspend fun Path.holdsGallery(gid: Long?): Boolean {
  * The configured location a recorded location string names, or null if it is not
  * one any more -- a location removed from the settings still has its downloads,
  * and their directories are then found the slow way.
+ *
+ * A location reaches the database in two spellings and both have to be
+ * understood. The settings hold a URI -- `smb://host:445/share`, `file:///x`,
+ * `content://...` -- and a picker hands that same string over; `Path.toString()`
+ * makes `smb:/host:445/share` and `/x` of them, which is what `recordDownloadDir`
+ * writes once the directory has been resolved. Comparing against one spelling
+ * only is what made a picked location resolve to the default: the record was a
+ * URI, the lookup was a path, and nothing matched.
+ *
+ * The parse is idempotent for a path spelling, so asking both ways costs one
+ * `runCatching` and repairs rows written by either writer.
  */
-internal fun recordedLocationPath(location: String?): Path? = location?.let { saved -> allDownloadLocations.firstOrNull { it.toString() == saved } }
+internal fun recordedLocationPath(location: String?): Path? = location?.let { saved ->
+    allDownloadLocations.firstOrNull { it.toString() == saved }
+        ?: allDownloadLocations.firstOrNull { path ->
+            runCatching { Uri.parse(saved).toOkioPath().toString() }.getOrNull() == path.toString()
+        }
+}
 
 /**
  * The archive names this app looks for, in the order it prefers them.
