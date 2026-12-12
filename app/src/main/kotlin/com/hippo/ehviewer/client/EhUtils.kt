@@ -201,8 +201,10 @@ object EhUtils {
      * The transfer runs in [ArchiveDownloadService]: an archive takes minutes and
      * has to keep going after the detail page is left, with a notification that
      * shows progress and can stop it.
+     *
+     * [location] is where the user asked this one to go, or null for the default.
      */
-    fun downloadArchive(context: Context, galleryDetail: GalleryDetail, archive: Archive) {
-        ArchiveDownloadService.start(context, galleryDetail, archive)
+    fun downloadArchive(context: Context, galleryDetail: GalleryDetail, archive: Archive, location: String? = null) {
+        ArchiveDownloadService.start(context, galleryDetail, archive, location)
     }
 }

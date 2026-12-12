@@ -115,6 +115,8 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         val atHome: Boolean = false,
         /** archive@home: rebuild instead of answering from its cache. */
         val force: Boolean = false,
+        /** The location the user picked for this download, if they were asked. */
+        val location: String? = null,
     )
 
     override fun onCreate() {
@@ -143,6 +145,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                     title = intent.getStringExtra(KEY_TITLE).orEmpty(),
                     atHome = atHome,
                     force = intent.getBooleanExtra(KEY_FORCE, false),
+                    location = intent.getStringExtra(KEY_LOCATION),
                 )
                 // The notification has to exist before the work starts: a service
                 // that takes minutes to reach startForeground is killed. Only the
@@ -239,6 +242,11 @@ class ArchiveDownloadService : Service(), CoroutineScope {
      */
     private suspend fun showQueued(request: Request) {
         val detail = request.galleryDetail
+        // The picked location, written down before the directory exists: the den
+        // resolves against this record, so without it an archive lands at the
+        // default location and the pick would only have been a dialog. Same
+        // record, and same reason, as a page download's.
+        request.location?.let { EhDB.putDownloadLocation(request.gid, detail.downloadDirname(), it) }
         SpiderDen(detail).apply {
             initDownloadDir()
             runCatching { writeSpiderInfo(detail.pages) }.onFailure { logcat(it) }
@@ -495,6 +503,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         private const val KEY_AT_HOME = "at_home"
         private const val KEY_FORCE = "force"
         private const val KEY_TITLE = "title"
+        private const val KEY_LOCATION = "location"
         private const val NOTIFICATION_ID = 10
         private const val NOTIFY_INTERVAL_MILLIS = 500L
         private const val SPEED_SAMPLE_MILLIS = 1000L
@@ -506,7 +515,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
          * paid call, and it belongs where a failure can be reported on the
          * notification that is already showing.
          */
-        fun startAtHome(context: Context, galleryDetail: GalleryDetail, force: Boolean) {
+        fun startAtHome(context: Context, galleryDetail: GalleryDetail, force: Boolean, location: String? = null) {
             val bundle = Bundle().apply {
                 putLong(KEY_GID, galleryDetail.gid)
                 putAll(encodeToSavedState(galleryDetail))
@@ -517,10 +526,11 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                 .putExtra(KEY_AT_HOME, true)
                 .putExtra(KEY_FORCE, force)
                 .putExtra(KEY_TITLE, EhUtils.getSuitableTitle(galleryDetail))
+            location?.let { intent.putExtra(KEY_LOCATION, it) }
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun start(context: Context, galleryDetail: GalleryDetail, archive: Archive) {
+        fun start(context: Context, galleryDetail: GalleryDetail, archive: Archive, location: String? = null) {
             val bundle = Bundle().apply {
                 putLong(KEY_GID, galleryDetail.gid)
                 putAll(encodeToSavedState(galleryDetail))
@@ -531,6 +541,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                 .putExtra(KEY_RES, archive.res)
                 .putExtra(KEY_HATH, archive.isHath)
                 .putExtra(KEY_TITLE, EhUtils.getSuitableTitle(galleryDetail))
+            location?.let { intent.putExtra(KEY_LOCATION, it) }
             ContextCompat.startForegroundService(context, intent)
         }
 

@@ -127,6 +127,7 @@ import com.hippo.ehviewer.ktbuilder.executeIn
 import com.hippo.ehviewer.ktbuilder.imageRequest
 import com.hippo.ehviewer.ui.GalleryInfoBottomSheet
 import com.hippo.ehviewer.ui.MainActivity
+import com.hippo.ehviewer.ui.askDownloadLocation
 import com.hippo.ehviewer.ui.confirmRemoveDownload
 import com.hippo.ehviewer.ui.destinations.GalleryCommentsScreenDestination
 import com.hippo.ehviewer.ui.getFavoriteIcon
@@ -593,7 +594,7 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
                 // Before the snackbar, which suspends until it is dismissed: a
                 // back-press during those seconds cancels this coroutine and the
                 // service would never be started.
-                ArchiveDownloadService.startAtHome(context, galleryDetail, force)
+                ArchiveDownloadService.startAtHome(context, galleryDetail, force, askDownloadLocation())
                 snackbar(downloadStarted)
             }.onFailure {
                 logcat(it)
@@ -647,7 +648,7 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
                                 // coroutine dies with the screen: leaving the page
                                 // during those seconds meant the service was never
                                 // started, so nothing happened at all.
-                                EhUtils.downloadArchive(context, galleryDetail, selected)
+                                EhUtils.downloadArchive(context, galleryDetail, selected, askDownloadLocation())
                                 snackbar(downloadStarted)
                             }
                         }

@@ -120,6 +120,46 @@ suspend fun keepNoMediaFileStatus(downloadDirs: List<Path> = allDownloadLocation
 
 fun getFavoriteIcon(favorited: Boolean) = if (favorited) Icons.Default.Favorite else Icons.Default.FavoriteBorder
 
+/**
+ * Ask which location a download should be written to, when the user asked to be
+ * asked.
+ *
+ * Returns the location as the settings spell it -- the string itself, not the
+ * path it resolves to: the default is stored as one and compared as one, and a
+ * path does not always spell it the same way, since a `file` location resolves
+ * to a bare path while a recorded location is written as one.
+ *
+ * Null means there is nothing to choose: one location is no choice at all, the
+ * setting is off, or the dialog was dismissed -- which is a download that goes to
+ * the default, not a download refused.
+ */
+context(_: DialogState)
+suspend fun askDownloadLocation(): String? {
+    if (!Settings.alwaysAskDownloadLocation.value) return null
+    val locations = Settings.downloadLocations.value.mapNotNull { uriStr ->
+        runCatching { Uri.parse(uriStr).toOkioPath() }.getOrNull()?.let { uriStr to it }
+    }.sortedBy { it.first }
+    if (locations.size <= 1) return null
+    val (picked, checked) = awaitSelectItemWithCheckBox(
+        items = locations.map { (uriStr, path) ->
+            // An SMB location is a URL the user typed, so it reads better as it
+            // was typed; a local one is a SAF path, which is only readable once it
+            // is displayed the way the settings show it.
+            if (uriStr in Settings.smbLocations.value) uriStr else Uri.parse(uriStr).displayPath ?: path.toString()
+        },
+        title = R.string.settings_download_location_title,
+        checkBoxText = R.string.remember_download_location,
+    )
+    val location = locations.getOrNull(picked)?.first ?: return null
+    // Ticking the box is what the settings switch does: stop asking, and use this
+    // location from now on.
+    if (checked) {
+        Settings.defaultDownloadLocationUri.value = location
+        Settings.alwaysAskDownloadLocation.value = false
+    }
+    return location
+}
+
 context(_: DialogState, _: MainActivity)
 suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGalleryInfo) {
     if (isAtLeastT) {
@@ -135,42 +175,10 @@ suspend fun startDownload(forceDefault: Boolean, vararg galleryInfos: BaseGaller
     }
     var justStart = forceDefault
     var label: String? = null
-    // The location picked for this download, when the user was asked.
-    var location: String? = null
     // Asked before the label, because where a gallery is written is the choice
     // that is awkward to undo later -- moving a directory between locations is a
     // copy -- while a label can be changed from the download list at any time.
-    if (!forceDefault && Settings.alwaysAskDownloadLocation.value) {
-        // The configured strings themselves, not the paths they resolve to: the
-        // default is stored as a string and compared as one, and a path does not
-        // always spell it the same way -- a `file` location resolves to a bare
-        // path, a recorded location is written as one.
-        val locations = Settings.downloadLocations.value.mapNotNull { uriStr ->
-            runCatching { Uri.parse(uriStr).toOkioPath() }.getOrNull()?.let { uriStr to it }
-        }.sortedBy { it.first }
-        // A single location is no choice at all.
-        if (locations.size > 1) {
-            val (picked, checked) = awaitSelectItemWithCheckBox(
-                items = locations.map { (uriStr, path) ->
-                    // An SMB location is a URL the user typed, so it reads better
-                    // as it was typed; a local one is a SAF path, which is only
-                    // readable once it is displayed the way the settings show it.
-                    if (uriStr in Settings.smbLocations.value) uriStr else Uri.parse(uriStr).displayPath ?: path.toString()
-                },
-                title = R.string.settings_download_location_title,
-                checkBoxText = R.string.remember_download_location,
-            )
-            locations.getOrNull(picked)?.let { (uriStr, _) ->
-                location = uriStr
-                // Ticking the box is what the settings switch does: stop asking,
-                // and use this location from now on.
-                if (checked) {
-                    Settings.defaultDownloadLocationUri.value = uriStr
-                    Settings.alwaysAskDownloadLocation.value = false
-                }
-            }
-        }
-    }
+    val location = if (forceDefault) null else askDownloadLocation()
     // Get default download label
     if (!justStart && Settings.hasDefaultDownloadLabel) {
         label = Settings.defaultDownloadLabel
