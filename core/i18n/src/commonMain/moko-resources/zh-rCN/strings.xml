@@ -104,7 +104,7 @@
     <string name="cloudflare_bypass_failed">未能绕过 Cloudflare 验证</string>
     <string name="cloudflare_verify_hint">在下方页面等待 Cloudflare 验证通过，通过后会自动关闭。</string>
     <string name="cloudflare_verify_action">去验证</string>
-    <string name="account_uid">UID：%1$s</string>
+    <string name="account_uid">UID: %1$s</string>
     <string name="cloudflare_still_blocked">浏览器已经通过验证，但应用自身的请求仍被拦截。请改用“通过网页登录”。</string>
     <!-- Gallery List -->
     <string name="gallery_list_search_bar_hint_exhentai">搜索 ExHentai</string>

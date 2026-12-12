@@ -212,6 +212,14 @@ fun AnimatedVisibilityScope.CookieSignInScreen(navigator: DestinationsNavigator)
                     }
                 }
             }.onSuccess {
+                // This path can never fetch a display name: the forum keeps a
+                // session of its own and does not take the identity the main site
+                // goes by. The id is what the account is called here, and it is
+                // written now rather than left to the profile fetch, which has no
+                // business deciding it.
+                Settings.displayName.value = EhCookieStore.getUserId()?.let {
+                    appCtx.getString(R.string.account_uid, it)
+                }
                 postLogin()
             }
         }
