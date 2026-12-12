@@ -370,7 +370,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
             var lastSampleAt = SystemClock.elapsedRealtime()
             var lastSampleBytes = 0L
             var speed = 0L
-            response.bodyAsChannel().copyTo(part) { written ->
+            response.bodyAsChannel().copyTo(part, total) { written ->
                 // Sampled on a wall clock rather than per chunk: the chunks are as
                 // irregular as the network, and a speed read off one of them says
                 // nothing. Once a second is also as often as a number on screen can
@@ -569,7 +569,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
  * Copy the body into [file], reporting how many bytes have arrived.
  */
 @OptIn(InternalAPI::class)
-private suspend fun ByteReadChannel.copyTo(file: Path, onProgress: (Long) -> Unit) {
+private suspend fun ByteReadChannel.copyTo(file: Path, total: Long, onProgress: (Long) -> Unit) {
     file.write {
         var written = 0L
         while (!isClosedForRead) {
@@ -578,5 +578,14 @@ private suspend fun ByteReadChannel.copyTo(file: Path, onProgress: (Long) -> Uni
             awaitContent()
         }
         rethrowCloseCauseIfNeeded()
+        // A body that ends early closes the channel without a cause -- the loop
+        // simply finds no more content -- so a dropped transfer looks exactly
+        // like a finished one here. Publishing it would put a truncated file
+        // under the gallery's name, which is worse than a failed download: the
+        // pages after the cut would never be fetched again. Checked against the
+        // announced length, which is the only count that means anything.
+        if (total > 0 && written != total) {
+            throw IOException("Truncated: $written of $total bytes")
+        }
     }
 }

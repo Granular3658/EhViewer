@@ -135,9 +135,24 @@ fn handle_entry(handle: u64) -> Result<(Target, FileHandle)> {
     handles().lock().unwrap().get(&handle).cloned().ok_or_else(|| anyhow!("Invalid SMB handle {handle}"))
 }
 
-fn writers() -> &'static Mutex<HashMap<u64, WriteHandle>> {
-    static WRITERS: OnceLock<Mutex<HashMap<u64, WriteHandle>>> = OnceLock::new();
+/// Open writers, each with the target it was opened from -- the same shape as
+/// [`handles`], and for the same reason: a write that cannot be closed has to be
+/// able to say whose session is at fault.
+fn writers() -> &'static Mutex<HashMap<u64, (Target, WriteHandle)>> {
+    static WRITERS: OnceLock<Mutex<HashMap<u64, (Target, WriteHandle)>>> = OnceLock::new();
     WRITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Forget the cached session for a target, which drops its connection.
+///
+/// A writer whose CLOSE could not be delivered leaves the file open on the
+/// server: a write takes the share mode that lets nobody else in, so the file
+/// cannot be deleted or rewritten until the server gives up on the connection --
+/// which, with the default `deadtime`, means until the server is restarted. The
+/// handle is ours and already gone; the connection is the only thing left to drop.
+fn drop_session(target: &Target, reason: &str) {
+    log::warn!(target: "smb", "dropping the session for {}: {reason}", target.addr());
+    sessions().lock().unwrap().remove(&target.key());
 }
 
 async fn connect(target: &Target) -> Result<Session> {
@@ -411,7 +426,7 @@ pub fn create(target: &Target) -> Result<u64> {
             let writer = timeout(OP_TIMEOUT, client.create_file_writer(tree, &target.sub)).await.map_err(|_| anyhow!("Timed out creating {:?}", target.sub))??;
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let handle = NEXT.fetch_add(1, Ordering::Relaxed);
-            writers().lock().unwrap().insert(handle, Arc::new(AsyncMutex::new(Some(writer))));
+            writers().lock().unwrap().insert(handle, (target.clone(), Arc::new(AsyncMutex::new(Some(writer)))));
             Ok(handle)
         })
     })
@@ -422,7 +437,7 @@ pub fn create(target: &Target) -> Result<u64> {
 /// The chunk is borrowed: the caller's buffer is only read, and copying it into
 /// an owned `Vec` first was one more copy per 64 KiB on the way to the server.
 pub fn write(handle: u64, data: &[u8]) -> Result<()> {
-    let writer = writers().lock().unwrap().get(&handle).cloned().ok_or_else(|| anyhow!("Invalid SMB write handle {handle}"))?;
+    let writer = writers().lock().unwrap().get(&handle).map(|(_, writer)| writer.clone()).ok_or_else(|| anyhow!("Invalid SMB write handle {handle}"))?;
     runtime().block_on(async {
         let mut guard = writer.lock().await;
         let writer = guard.as_mut().ok_or_else(|| anyhow!("SMB write handle {handle} is closed"))?;
@@ -431,9 +446,13 @@ pub fn write(handle: u64, data: &[u8]) -> Result<()> {
 }
 
 /// Flush and close the writer, returning the total bytes written.
+///
+/// A close that fails is not just a failed call: the CLOSE never reached the
+/// server, so the file is still open there under a share mode that keeps everyone
+/// else out. The session goes with it -- see [`drop_session`].
 pub fn write_close(handle: u64) -> Result<u64> {
     let writer = writers().lock().unwrap().remove(&handle);
-    let Some(writer) = writer else {
+    let Some((target, writer)) = writer else {
         return Ok(0);
     };
 
@@ -442,7 +461,17 @@ pub fn write_close(handle: u64) -> Result<u64> {
         let Some(writer) = guard.take() else {
             return Ok(0);
         };
-        timeout(OP_TIMEOUT, writer.finish()).await.map_err(|_| anyhow!("Timed out closing SMB write handle {handle}"))?.map_err(anyhow::Error::from)
+        match timeout(OP_TIMEOUT, writer.finish()).await {
+            Ok(Ok(total)) => Ok(total),
+            Ok(Err(err)) => {
+                drop_session(&target, &format!("the close failed: {err}"));
+                Err(err.into())
+            }
+            Err(_) => {
+                drop_session(&target, "the close timed out");
+                Err(anyhow!("Timed out closing SMB write handle {handle}"))
+            }
+        }
     })
 }
 
