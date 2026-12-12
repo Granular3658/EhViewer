@@ -1453,8 +1453,13 @@ suspend fun resolveDownloadDirSuspending(location: String?, dirname: String): Pa
     // is already talking to. Falling straight through to the race below is what
     // turned every SMB gallery into a `STATUS_OBJECT_NAME_NOT_FOUND` and a page
     // that never loads.
-    recordedLocationPath(location)?.let { it / dirname }?.takeIf { it.isDirectory }?.let { return it }
-    val candidates = writableDownloadLocations.filter { it.toString() != location }
+    val recorded = recordedLocationPath(location)
+    recorded?.let { it / dirname }?.takeIf { it.isDirectory }?.let { return it }
+    // Compared as a path, not as a string: the record can be the URI spelling
+    // while the configured location is a `Path`, and a raw comparison then fails
+    // to exclude the one location that has just been asked -- so it is asked
+    // again, in the race, for nothing.
+    val candidates = writableDownloadLocations.filter { it != recorded }
     if (candidates.isEmpty()) return null
     val gid = dirname.substringBefore('-').toLongOrNull()
     // The racers live outside this coroutine on purpose: a loser is blocked in a
