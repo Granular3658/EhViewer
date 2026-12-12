@@ -340,7 +340,12 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         // No resume. The H@H archive handler answers 404 to a range request and
         // 416 to one it reads as out of bounds, so a part file left by an earlier
         // attempt is only in the way: start over rather than pick it up.
-        part.delete()
+        //
+        // Best effort, though. The write below truncates the file anyway, so a
+        // delete the share refuses -- it answers STATUS_NOT_A_DIRECTORY for a
+        // path whose shape it does not like -- must not be what ends the
+        // transfer before it starts.
+        runCatching { part.delete() }.onFailure { logcat(it) }
         val url = if (request.atHome) {
             ArchiveAtHome.archiveUrl(gid, request.galleryDetail.token, request.force)
         } else {

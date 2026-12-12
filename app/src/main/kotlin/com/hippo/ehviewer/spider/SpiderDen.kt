@@ -691,7 +691,12 @@ class SpiderDen(val info: GalleryInfo) {
         // is never read, and leaving it would mean it is rewritten from the start
         // next time anyway. Removing it here is what makes "an interrupted write
         // is recoverable" true rather than just "detectable".
-        downloadDir?.resolve(archivePartName)?.delete()
+        //
+        // Best effort: this runs on the way into a gallery, so a share that
+        // refuses the delete must not be able to stop the reader from opening it.
+        downloadDir?.resolve(archivePartName)?.let { part ->
+            runCatching { part.delete() }.onFailure { logcat(it) }
+        }
     }
 
     suspend fun initDownloadDir() {
