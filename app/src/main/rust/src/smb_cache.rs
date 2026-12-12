@@ -176,8 +176,10 @@ struct Readahead {
     file: Target,
     /// The window to stop at, exclusive.
     target: u64,
-    /// The window the fetch has reached, exclusive. It never goes back: what the
-    /// reader has passed is either read already or skipped by a seek.
+    /// The window the fetch has reached, exclusive. It only goes back when the
+    /// reader does: what it has passed is either read already or skipped by a
+    /// seek, and a seek that leaves it a whole readahead behind is re-anchored
+    /// in [`maybe_readahead`] rather than left pointing at windows nobody wants.
     upto: u64,
     /// When the reader last touched the file; a fetch waits for it to go quiet.
     idle_since: Instant,
@@ -209,9 +211,26 @@ fn maybe_readahead(handle: u64, key: &Key, end_offset: u64) {
     }
     let size = key.7;
     let first = end_offset.div_ceil(WINDOW);
-    let last = size.div_ceil(WINDOW).min(first.saturating_add((bytes / WINDOW).max(1)));
+    let span = (bytes / WINDOW).max(1);
+    let last = size.div_ceil(WINDOW).min(first.saturating_add(span));
     let mut guard = cache().lock().unwrap();
     if let Some(state) = guard.readahead.get_mut(key) {
+        if state.upto > last {
+            // The reader has fallen behind the fetch by more than the readahead
+            // it is entitled to: it jumped back, or reopened a file it had
+            // already read to the end. The frontier then points at windows it
+            // has left -- and since `upto` has caught up with `target`, the
+            // fetcher would never be woken for this file again, leaving every
+            // window of the rest of it one round trip. Re-anchor instead.
+            //
+            // A small backward seek lands here too, and costs nothing: the
+            // windows it returns to are usually still cached, so the refetch
+            // that follows hits them rather than the share.
+            state.upto = first;
+            state.target = last;
+            state.idle_since = Instant::now();
+            return;
+        }
         // A seek may have jumped past what was fetched: what it skipped is not
         // worth reading, so the fetch continues from where the reader is.
         if state.upto < first {
