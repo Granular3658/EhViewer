@@ -412,7 +412,11 @@ class SpiderDen(val info: GalleryInfo) {
                 }
             }
         }
-        tempDownloadDir?.delete()
+        tempDownloadDir?.let { temp ->
+            runCatching { temp.delete() }.onFailure {
+                logcat(ARCHIVE_TAG) { "temp dir not deleted: $temp" }
+            }
+        }
     }
 
     /**

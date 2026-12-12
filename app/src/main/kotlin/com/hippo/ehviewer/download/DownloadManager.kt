@@ -777,8 +777,12 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             ensureDownload()
 
             if (deleteFiles) {
-                info.downloadDir?.delete()
-                info.tempDownloadDir?.delete()
+                // Best effort, both of them: a share is entitled to refuse a
+                // delete, and a refusal used to leave the app dead with the row
+                // still in the list. The record goes either way -- what is left
+                // on the share is then the user's to clean up, not a crash.
+                runCatching { info.downloadDir?.delete() }.onFailure { logcat(it) }
+                runCatching { info.tempDownloadDir?.delete() }.onFailure { logcat(it) }
                 EhDB.removeDownloadDirname(info.gid)
                 // The directory just got removed, drop its cached resolution
                 info.dirname?.let { downloadDirCache.remove("${info.location.orEmpty()}/$it") }
