@@ -186,7 +186,17 @@ class SmbProvider : ContentProvider() {
                         }
                     }
                 } catch (t: Throwable) {
-                    Log.e(TAG, "SMB stream failed: $uri", t)
+                    // A caller that reads only the head of a file and closes --
+                    // the archive service reads two bytes to check the format --
+                    // leaves the next write to this pipe with a broken pipe. That
+                    // is the caller having what it came for, not a stream that
+                    // failed, and it used to print a stack trace on every archive
+                    // download.
+                    if (t.isBrokenPipe()) {
+                        Log.d(TAG, "reader closed early: $uri")
+                    } else {
+                        Log.e(TAG, "SMB stream failed: $uri", t)
+                    }
                 } finally {
                     handle?.let { smbHandle ->
                         runCatching { SmbRepository.close(smbHandle.value) }
@@ -342,4 +352,18 @@ class SmbProvider : ContentProvider() {
          */
         const val MAX_STREAMS = 64
     }
+}
+
+/**
+ * Whether this is a pipe whose reader has gone away.
+ *
+ * The pipe is how a stream reaches the caller, so a write to it fails with
+ * `EPIPE` exactly when the caller closed its end -- which a caller that only
+ * wanted the first bytes does on purpose. The cause is an `ErrnoException`, and
+ * the message is the only stable way to it: the wrapper type differs between the
+ * file descriptor subclasses.
+ */
+private fun Throwable.isBrokenPipe(): Boolean = generateSequence(this) { it.cause }.any { cause ->
+    (cause as? android.system.ErrnoException)?.errno == android.system.OsConstants.EPIPE ||
+        cause.message?.contains("EPIPE") == true
 }
