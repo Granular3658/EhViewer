@@ -783,7 +783,6 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 // on the share is then the user's to clean up, not a crash.
                 runCatching { info.downloadDir?.delete() }.onFailure { logcat(it) }
                 runCatching { info.tempDownloadDir?.delete() }.onFailure { logcat(it) }
-                EhDB.removeDownloadDirname(info.gid)
                 // The directory just got removed, drop its cached resolution
                 info.dirname?.let { downloadDirCache.remove("${info.location.orEmpty()}/$it") }
             }

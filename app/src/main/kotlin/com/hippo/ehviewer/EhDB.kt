@@ -90,15 +90,26 @@ object EhDB {
         val dao = db.downloadsDao()
         dao.delete(downloadInfo.downloadInfo)
         deleteGalleryInfo(downloadInfo.galleryInfo)
+        // The directory name goes with the download, whether or not its files
+        // were deleted. A download that is no longer tracked has no directory to
+        // keep a name for, and the row is not a convenience: restore scans the
+        // locations and finds a directory without it, while a row that outlives
+        // the download keeps naming the location the gallery used to be in -- so
+        // moving a directory and adding it again leaves a record nothing can ever
+        // clear, one per move.
+        db.downloadDirnameDao().deleteByKey(downloadInfo.gid)
     }
 
     suspend fun randomLocalFav() = db.localFavoritesDao().random()
 
     suspend fun removeDownloadInfo(downloadInfo: List<DownloadInfo>) {
         val dao = db.downloadsDao()
+        val dirnameDao = db.downloadDirnameDao()
         downloadInfo.forEach {
             dao.delete(it.downloadInfo)
             deleteGalleryInfo(it.galleryInfo)
+            // Same as the single case above: the row goes with the download.
+            dirnameDao.deleteByKey(it.gid)
         }
     }
 
@@ -122,11 +133,6 @@ object EhDB {
     suspend fun putDownloadDirname(gid: Long, dirname: String) {
         val dao = db.downloadDirnameDao()
         dao.upsert(DownloadDirname(gid, dirname))
-    }
-
-    suspend fun removeDownloadDirname(gid: Long) {
-        val dao = db.downloadDirnameDao()
-        dao.deleteByKey(gid)
     }
 
     private suspend fun importDownloadDirname(downloadDirnameList: List<DownloadDirname>) {

@@ -50,6 +50,7 @@ import com.ehviewer.core.model.GalleryInfo.Companion.LOCAL_FAVORITED
 import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
 import com.ehviewer.core.ui.component.LabeledCheckbox
 import com.ehviewer.core.util.isAtLeastT
+import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.mapToLongArray
 import com.ehviewer.core.util.toEpochMillis
 import com.ehviewer.core.util.toLocalDateTime
@@ -432,11 +433,10 @@ suspend fun confirmRemoveDownloadRange(list: Collection<DownloadInfo>) {
         // Delete image files
         if (checked) {
             list.forEach { info ->
-                // Delete file
-                info.downloadDir?.delete()
-                info.tempDownloadDir?.delete()
-                // Remove download path
-                EhDB.removeDownloadDirname(info.gid)
+                // Best effort, as in `deleteDownload`: the record is already
+                // gone, and a share that refuses a delete must not fail the rest.
+                runCatching { info.downloadDir?.delete() }.onFailure { logcat(it) }
+                runCatching { info.tempDownloadDir?.delete() }.onFailure { logcat(it) }
             }
         }
     }
