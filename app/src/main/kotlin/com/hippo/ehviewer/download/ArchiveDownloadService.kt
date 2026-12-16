@@ -342,6 +342,12 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         // token. So the identity is the gallery's own -- gid, token, and the
         // resolution asked for -- and a part file left by another one is thrown
         // away rather than stitched onto.
+        //
+        // The length is recorded beside it because the archiver can answer the same
+        // gallery with a different variant -- the resampled archive -- and a variant
+        // is a different length, which is the one thing a part file cannot tell by
+        // itself: a prefix of one variant stitched to the rest of another is a file
+        // that is neither, and its own length check would pass.
         val stamp = dir.resolve("$gid.zip.part.src")
         val url = if (request.atHome) {
             ArchiveAtHome.archiveUrl(gid, request.galleryDetail.token, request.force)
@@ -350,15 +356,14 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                 ?: throw IOException("No archive link for $gid")
         }
         val identity = "$gid:${request.galleryDetail.token}:${request.res}"
-        val sameGallery = runCatching { stamp.read { readString() } == identity }.getOrDefault(false)
+        val recorded = runCatching { stamp.read { readString() } }.getOrNull()?.lines()
+        val sameGallery = recorded?.getOrNull(0) == identity
+        var knownTotal = if (sameGallery) recorded?.getOrNull(1)?.toLongOrNull() ?: 0L else 0L
         var resumeFrom = if (sameGallery) {
             runCatching { SystemFileSystem.metadataOrNull(part)?.size ?: 0L }.getOrDefault(0L)
         } else {
             0L
         }
-        // Written before the transfer, so an attempt that dies half way leaves the
-        // gallery behind for the next one to match against.
-        runCatching { stamp.write { write(identity.encodeToByteArray()) } }.onFailure { logcat(it) }
         while (true) {
             val restart = ktorClient.prepareRequest(url) {
                 // A mirror is a third party: it gets the key that was stored for it
@@ -391,6 +396,18 @@ class ArchiveDownloadService : Service(), CoroutineScope {
                 } else {
                     response.contentLength() ?: 0L
                 }
+                // The same gallery can be answered with a different variant, and a
+                // variant is a different length: the bytes the part file holds are
+                // then a prefix of something else, and appending to them would build
+                // a file that is neither. A length that is not the one the part was
+                // written against is a reason to start over, not to trust the range.
+                if (resumeFrom > 0 && knownTotal > 0 && total > 0 && total != knownTotal) {
+                    return@execute true
+                }
+                knownTotal = total
+                // Written before the bytes are, so an attempt that dies half way
+                // leaves both the gallery and the length behind.
+                runCatching { stamp.write { write("$identity\n$total".encodeToByteArray()) } }.onFailure { logcat(it) }
                 notify(gid, progressText(resumeFrom, total, 0), resumeFrom, total)
                 var lastPercent = -1
                 var lastSampleAt = SystemClock.elapsedRealtime()
