@@ -234,6 +234,19 @@ pub fn smbCreate(mut env: JNIEnv, _: JClass, host: JString, port: jint, share: J
     })
 }
 
+/// Opens the remote file for writing at `offset`, without truncating.
+///
+/// The positioned sibling of [smbCreate]: a transfer that was cut writes its
+/// tail from where the file ends instead of starting the whole archive again.
+#[jni_fn("com.hippo.ehviewer.jni.SmbKt")]
+pub fn smbCreateAt(mut env: JNIEnv, _: JClass, host: JString, port: jint, share: JString, sub: JString, user: JString, pass: JString, domain: JString, offset: jlong) -> jlong {
+    jni_throwing(&mut env, |env| {
+        let target = read_target(env, &host, port, &share, &sub, &user, &pass, &domain)?;
+        ensure!(offset >= 0, "Negative SMB write offset");
+        Ok(smb::create_at(&target, offset as u64)? as jlong)
+    })
+}
+
 /// Writes `len` bytes from the direct buffer into the writer.
 #[jni_fn("com.hippo.ehviewer.jni.SmbKt")]
 pub fn smbWrite(mut env: JNIEnv, _: JClass, handle: jlong, buffer: JByteBuffer, len: jint) -> jint {

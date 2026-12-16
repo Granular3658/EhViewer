@@ -4,6 +4,7 @@ import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.jni.smbClearCache
 import com.hippo.ehviewer.jni.smbClose
 import com.hippo.ehviewer.jni.smbCreate
+import com.hippo.ehviewer.jni.smbCreateAt
 import com.hippo.ehviewer.jni.smbDelete
 import com.hippo.ehviewer.jni.smbDirectBuffer
 import com.hippo.ehviewer.jni.smbForgetPath
@@ -369,6 +370,28 @@ object SmbRepository {
                 credentials.user,
                 credentials.password,
                 credentials.domain,
+            )
+            SmbWriteHandle(handle)
+        }
+    }
+
+    /**
+     * Opens the remote file for writing at [offset] without truncating.
+     *
+     * What is already there stays: a transfer that was cut writes its tail from
+     * where the file ends.
+     */
+    suspend fun createAt(location: SmbLocation, offset: Long): SmbWriteHandle = withContext(Dispatchers.IO) {
+        withTarget(location) { credentials ->
+            val handle = smbCreateAt(
+                location.host,
+                location.port,
+                location.share,
+                location.subPath,
+                credentials.user,
+                credentials.password,
+                credentials.domain,
+                offset,
             )
             SmbWriteHandle(handle)
         }

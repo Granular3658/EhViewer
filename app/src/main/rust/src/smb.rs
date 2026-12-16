@@ -420,16 +420,41 @@ pub fn close(handle: u64) -> Result<()> {
 /// The returned writer owns its own connection and tree handle, so it can be
 /// driven by `write`/`write_close` later without holding the session lock.
 pub fn create(target: &Target) -> Result<u64> {
+    create_inner(target, None)
+}
+
+/// Opens the remote file for writing at `offset` without truncating.
+///
+/// The positioned sibling of [`create`], for a transfer that was cut and is
+/// being continued: what an earlier attempt already wrote stays, and this
+/// writer's first byte lands where it stopped. The offset is the caller's to
+/// know -- the archive it is fetching announces its length, and the part file
+/// it holds says how much of it arrived.
+pub fn create_at(target: &Target, offset: u64) -> Result<u64> {
+    create_inner(target, Some(offset))
+}
+
+fn create_inner(target: &Target, offset: Option<u64>) -> Result<u64> {
     runtime().block_on(async {
         with_session!(target, |session| {
             let Session { client, tree, .. } = session;
-            let writer = timeout(OP_TIMEOUT, client.create_file_writer(tree, &target.sub)).await.map_err(|_| anyhow!("Timed out creating {:?}", target.sub))??;
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let handle = NEXT.fetch_add(1, Ordering::Relaxed);
+            let writer = match offset {
+                Some(offset) => timeout(OP_TIMEOUT, client.create_file_writer_at(tree, &target.sub, offset)).await.map_err(|_| anyhow!("Timed out creating {:?} at {offset}", target.sub))??,
+                None => timeout(OP_TIMEOUT, client.create_file_writer(tree, &target.sub)).await.map_err(|_| anyhow!("Timed out creating {:?}", target.sub))??,
+            };
+            let handle = next_write_handle();
             writers().lock().unwrap().insert(handle, (target.clone(), Arc::new(AsyncMutex::new(Some(writer)))));
             Ok(handle)
         })
     })
+}
+
+/// Write handles are numbered by one counter, whichever way the writer was
+/// opened: two counters would hand the same number to a `create` and a
+/// `create_at` writer, and the second would overwrite the first in the map.
+fn next_write_handle() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Push a chunk of bytes to a writer opened with `create`.

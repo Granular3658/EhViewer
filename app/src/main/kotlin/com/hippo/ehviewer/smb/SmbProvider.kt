@@ -207,7 +207,12 @@ class SmbProvider : ContentProvider() {
                 }
             }
             return readSide
-        } else if (mode.contains('w', ignoreCase = true)) {
+        } else if (mode.contains('w', ignoreCase = true) || mode.contains('a', ignoreCase = true)) {
+            // Append is the same pipe with a different starting point: the writer
+            // opens the file at its current size instead of truncating it, so what
+            // an earlier attempt wrote stays. A file that is not there starts at
+            // zero, which is what an append onto nothing means.
+            val append = mode.contains('a', ignoreCase = true)
             val (readSide, writeSide) = withStreamSlot { ParcelFileDescriptor.createPipe() }
             // Write mode: the caller writes into `writeSide`; we drain `readSide`
             // on a worker thread and forward the bytes to the Rust SMB writer.
@@ -223,7 +228,14 @@ class SmbProvider : ContentProvider() {
             executor.execute {
                 var handle: SmbWriteHandle? = null
                 try {
-                    handle = runBlocking { SmbRepository.create(location) }
+                    handle = runBlocking {
+                        if (append) {
+                            val offset = SmbRepository.statOrNull(location)?.takeIf { !it.isDirectory }?.size ?: 0L
+                            SmbRepository.createAt(location, offset)
+                        } else {
+                            SmbRepository.create(location)
+                        }
+                    }
                     ParcelFileDescriptor.AutoCloseInputStream(readSide).use { input ->
                         val buffer = ByteArray(64 * 1024)
                         // One direct buffer for the whole stream, the way the read

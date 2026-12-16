@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.savedstate.serialization.decodeFromSavedState
 import androidx.savedstate.serialization.encodeToSavedState
 import com.ehviewer.core.files.SystemFileSystem
+import com.ehviewer.core.files.append
 import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.find
 import com.ehviewer.core.files.moveTo
@@ -43,8 +44,11 @@ import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.util.ensureSuccess
 import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.timeout
+import io.ktor.client.request.header
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentLength
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
@@ -71,10 +75,10 @@ import okio.Path
  * A service rather than a coroutine on the screen, because an archive is tens of
  * megabytes and leaving the gallery detail page must not abandon the transfer.
  *
- * There is no resume: the archive host answers 404 to a range request and 416 to
- * one it reads as out of bounds, so every attempt starts over. What a stopped
- * attempt leaves is the row and the directory marker -- not a part file worth
- * keeping, and not a transfer worth continuing.
+ * A cut transfer is continued rather than repeated: the archive host honours a
+ * range request, so a part file whose link is still the current one is asked for
+ * from its own length. What the link cannot say -- a range the server refuses --
+ * is answered by starting over.
  *
  * One request at a time. Two transfers would share one notification and one
  * `title`, and the first to finish would `stopSelf` the service out from under
@@ -275,7 +279,6 @@ class ArchiveDownloadService : Service(), CoroutineScope {
 
     private suspend fun run(request: Request) {
         val gid = request.gid
-        var part: Path? = null
         currentGid = gid
         try {
             // The archiver charges GP for the request that builds an archive, so a
@@ -297,9 +300,7 @@ class ArchiveDownloadService : Service(), CoroutineScope {
             lastNotifiedAt = 0
             notify(gid, getString(R.string.archive_download_preparing), 0, 0)
             val downloaded = prepare(request)
-            part = downloaded
             downloaded moveTo downloaded.parent!!.resolve("$gid.zip")
-            part = null
             // The archive is the whole gallery, so the download is finished.
             DownloadManager.markArchiveDownloaded(gid, request.galleryDetail.pages)
             SpiderDen(request.galleryDetail).apply {
@@ -314,15 +315,13 @@ class ArchiveDownloadService : Service(), CoroutineScope {
             }
             finish(gid)
         } catch (e: CancellationException) {
-            // The user stopped it. A part file is not worth keeping: nothing can
-            // continue it, and it is only the size of a transfer that will be
-            // redone from zero.
-            part?.let { runCatching { it.delete() } }
+            // The user stopped it. The part file stays: the next attempt continues
+            // from what arrived instead of paying for the same bytes twice.
             DownloadManager.abandonArchiveDownload(gid)
             throw e
         } catch (e: Throwable) {
             logcat(e)
-            // Kept on failure: its size is the only record of how far it got.
+            // Kept on failure too, for the same reason.
             DownloadManager.abandonArchiveDownload(gid)
             finish(gid, e)
         } finally {
@@ -337,74 +336,106 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         val spiderDen = SpiderDen(request.galleryDetail).apply { initDownloadDir() }
         val dir = spiderDen.downloadDir ?: throw IOException("No download directory for $gid")
         val part = dir.resolve("$gid.zip.part")
-        // No resume. The H@H archive handler answers 404 to a range request and
-        // 416 to one it reads as out of bounds, so a part file left by an earlier
-        // attempt is only in the way: start over rather than pick it up.
-        //
-        // Best effort, though. The write below truncates the file anyway, so a
-        // delete the share refuses -- it answers STATUS_NOT_A_DIRECTORY for a
-        // path whose shape it does not like -- must not be what ends the
-        // transfer before it starts.
-        runCatching { part.delete() }.onFailure { logcat(it) }
+        // The link is what says which archive this is: its key changes whenever
+        // the gallery does, so a part file whose link still matches is a prefix of
+        // this archive and can be continued. One whose link does not is an older
+        // build, and stitching the two would make a file that is neither.
+        val stamp = dir.resolve("$gid.zip.part.link")
         val url = if (request.atHome) {
             ArchiveAtHome.archiveUrl(gid, request.galleryDetail.token, request.force)
         } else {
             EhEngine.downloadArchive(gid, request.galleryDetail.token, request.res, request.isHath)
                 ?: throw IOException("No archive link for $gid")
         }
-        ktorClient.prepareRequest(url) {
-            // A mirror is a third party: it gets the key that was stored for it
-            // and no site referer, origin or cookie.
-            if (!request.atHome) {
-                applyEhConfig(EhUrl.getGalleryDetailUrl(gid, request.galleryDetail.token), EhUrl.origin)
-            }
-            timeout {
-                requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
-                socketTimeoutMillis = 60_000
-            }
-        }.execute { response ->
-            response.status.ensureSuccess()
-            val total = response.contentLength() ?: 0L
-            notify(gid, progressText(0, total, 0), 0, total)
-            var lastPercent = -1
-            var lastSampleAt = SystemClock.elapsedRealtime()
-            var lastSampleBytes = 0L
-            var speed = 0L
-            response.bodyAsChannel().copyTo(part, total) { written ->
-                // Sampled on a wall clock rather than per chunk: the chunks are as
-                // irregular as the network, and a speed read off one of them says
-                // nothing. Once a second is also as often as a number on screen can
-                // be read.
-                val now = SystemClock.elapsedRealtime()
-                val elapsed = now - lastSampleAt
-                val sampled = elapsed >= SPEED_SAMPLE_MILLIS
-                if (sampled) {
-                    speed = ((written - lastSampleBytes) * 1000 / elapsed).coerceAtLeast(0)
-                    lastSampleBytes = written
-                    lastSampleAt = now
+        val sameBuild = runCatching { stamp.read { readString() } == archiveIdentity(url) }.getOrDefault(false)
+        var resumeFrom = if (sameBuild) {
+            runCatching { SystemFileSystem.metadataOrNull(part)?.size ?: 0L }.getOrDefault(0L)
+        } else {
+            0L
+        }
+        // Written before the transfer, so an attempt that dies half way leaves the
+        // link behind for the next one to match against.
+        runCatching { stamp.write { write(archiveIdentity(url).encodeToByteArray()) } }.onFailure { logcat(it) }
+        while (true) {
+            val restart = ktorClient.prepareRequest(url) {
+                // A mirror is a third party: it gets the key that was stored for it
+                // and no site referer, origin or cookie.
+                if (!request.atHome) {
+                    applyEhConfig(EhUrl.getGalleryDetailUrl(gid, request.galleryDetail.token), EhUrl.origin)
                 }
-                notify(gid, progressText(written, total, speed), written, total)
-                if (total > 0) {
-                    val percent = (written * 100 / total).toInt()
-                    // The percentage is what moves the bar, the speed is what moves
-                    // the text, and on a big archive the bar can sit still for a
-                    // while -- so a sample is worth an update on its own.
-                    if (percent != lastPercent || sampled) {
-                        lastPercent = percent
-                        DownloadManager.updateArchiveProgress(gid, percent, speed, written, total)
+                if (resumeFrom > 0) {
+                    header(HttpHeaders.Range, "bytes=$resumeFrom-")
+                }
+                timeout {
+                    requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
+                    socketTimeoutMillis = 60_000
+                }
+            }.execute { response ->
+                // A part file is a prefix of the archive only if the server says
+                // so. A range it will not serve -- the file shrank, or the archive
+                // was rebuilt under the same link -- is not an error: the part goes
+                // and the archive is taken from the start.
+                val range = response.headers[HttpHeaders.ContentRange]
+                if (resumeFrom > 0 && (response.status != HttpStatusCode.PartialContent || range?.startsWith("bytes $resumeFrom-") != true)) {
+                    return@execute true
+                }
+                response.status.ensureSuccess()
+                // A 206 names the whole file in content-range and only the
+                // remainder in content-length, so the two have to come from
+                // different places depending on what was asked for.
+                val total = if (resumeFrom > 0) {
+                    range?.substringAfterLast('/')?.toLongOrNull() ?: 0L
+                } else {
+                    response.contentLength() ?: 0L
+                }
+                notify(gid, progressText(resumeFrom, total, 0), resumeFrom, total)
+                var lastPercent = -1
+                var lastSampleAt = SystemClock.elapsedRealtime()
+                var lastSampleBytes = resumeFrom
+                var speed = 0L
+                response.bodyAsChannel().copyTo(part, total, resumeFrom) { written ->
+                    // Sampled on a wall clock rather than per chunk: the chunks are as
+                    // irregular as the network, and a speed read off one of them says
+                    // nothing. Once a second is also as often as a number on screen can
+                    // be read.
+                    val now = SystemClock.elapsedRealtime()
+                    val elapsed = now - lastSampleAt
+                    val sampled = elapsed >= SPEED_SAMPLE_MILLIS
+                    if (sampled) {
+                        speed = ((written - lastSampleBytes) * 1000 / elapsed).coerceAtLeast(0)
+                        lastSampleBytes = written
+                        lastSampleAt = now
+                    }
+                    notify(gid, progressText(written, total, speed), written, total)
+                    if (total > 0) {
+                        val percent = (written * 100 / total).toInt()
+                        // The percentage is what moves the bar, the speed is what moves
+                        // the text, and on a big archive the bar can sit still for a
+                        // while -- so a sample is worth an update on its own.
+                        if (percent != lastPercent || sampled) {
+                            lastPercent = percent
+                            DownloadManager.updateArchiveProgress(gid, percent, speed, written, total)
+                        }
                     }
                 }
+                // A 200 is not enough: while the archive is still being prepared the
+                // archiver answers with a page saying so, and that page must not become
+                // the gallery's archive.
+                val head = SystemFileSystem.read(part) { readByteArray(2) }
+                if (head.size != 2 || head[0] != 'P'.code.toByte() || head[1] != 'K'.code.toByte()) {
+                    part.delete()
+                    throw IllegalStateException("The archiver returned a page instead of an archive")
+                }
+                // Complete: the link has nothing left to continue.
+                runCatching { stamp.delete() }.onFailure { logcat(it) }
+                false
             }
-            // A 200 is not enough: while the archive is still being prepared the
-            // archiver answers with a page saying so, and that page must not become
-            // the gallery's archive.
-            val head = SystemFileSystem.read(part) { readByteArray(2) }
-            if (head.size != 2 || head[0] != 'P'.code.toByte() || head[1] != 'K'.code.toByte()) {
-                part.delete()
-                throw IllegalStateException("The archiver returned a page instead of an archive")
-            }
+            if (!restart) return part
+            // The server would not continue this part: drop it and take the whole
+            // archive. A second refusal is a failure, not another round.
+            resumeFrom = 0
+            runCatching { part.delete() }.onFailure { logcat(it) }
         }
-        return part
     }
 
     private fun startForegroundSafely(gid: Long, text: String, done: Long, total: Long) {
@@ -566,12 +597,21 @@ class ArchiveDownloadService : Service(), CoroutineScope {
 }
 
 /**
+ * The part of an archive link that names the archive.
+ *
+ * The host is only the node that happens to serve it -- the same archive is
+ * handed out by different ones -- so the path is what says which archive this
+ * is, and it is the path that decides whether a part file can be continued.
+ */
+private fun archiveIdentity(url: String): String = url.substringAfter("://", "").substringAfter('/', "").substringBefore('#')
+
+/**
  * Copy the body into [file], reporting how many bytes have arrived.
  */
 @OptIn(InternalAPI::class)
-private suspend fun ByteReadChannel.copyTo(file: Path, total: Long, onProgress: (Long) -> Unit) {
-    file.write {
-        var written = 0L
+private suspend fun ByteReadChannel.copyTo(file: Path, total: Long, base: Long, onProgress: (Long) -> Unit) {
+    val drain: suspend Sink.() -> Unit = {
+        var written = base
         while (!isClosedForRead) {
             written += transferFrom(readBuffer)
             onProgress(written)
@@ -588,4 +628,7 @@ private suspend fun ByteReadChannel.copyTo(file: Path, total: Long, onProgress: 
             throw IOException("Truncated: $written of $total bytes")
         }
     }
+    // A part file is a prefix of the archive, so a continued transfer adds to it
+    // instead of replacing what an earlier attempt already wrote.
+    if (base > 0) file.append { drain() } else file.write { drain() }
 }

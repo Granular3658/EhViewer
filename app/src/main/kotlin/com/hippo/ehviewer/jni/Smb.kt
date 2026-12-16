@@ -111,6 +111,21 @@ external fun smbCreate(
     domain: String,
 ): Long
 
+/**
+ * Opens the remote file for writing at [offset] without truncating, and returns
+ * an opaque write handle. What an earlier attempt wrote stays.
+ */
+external fun smbCreateAt(
+    host: String,
+    port: Int,
+    share: String,
+    sub: String,
+    user: String,
+    pass: String,
+    domain: String,
+    offset: Long,
+): Long
+
 /** Writes [length] bytes from the direct buffer to the writer opened by [smbCreate]. */
 external fun smbWrite(
     handle: Long,

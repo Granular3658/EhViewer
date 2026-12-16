@@ -329,6 +329,28 @@ class AndroidFileSystem(context: Context) : FileSystem() {
     }
 
     /**
+     * The same stream as [rawSink], starting at the end of what is already there
+     * instead of replacing it.
+     *
+     * The difference reaches the share: the provider turns an append into a write
+     * at the file's current size rather than a create that truncates, which is
+     * what lets a cut transfer be continued.
+     */
+    fun rawAppendingSink(file: Path): RawSink {
+        if (file.isSmb) {
+            val stream = contentResolver.openOutputStream(file.toUri(), "wa")
+                ?: throw FileNotFoundException("Failed to open SMB file for writing: $file")
+            return stream.asSink()
+        }
+        if (file.isPhysicalFile()) {
+            return FileOutputStream(file.toFile(), true).asSink()
+        }
+        val stream = contentResolver.openOutputStream(ensureDocument(file), "wa")
+            ?: throw FileNotFoundException("Failed to open $file for writing")
+        return stream.asSink()
+    }
+
+    /**
      * The URI of a document that exists, creating it if it does not.
      *
      * Opening a content URI does not create the document behind it. The provider
