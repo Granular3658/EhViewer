@@ -76,9 +76,9 @@ import okio.Path
  * megabytes and leaving the gallery detail page must not abandon the transfer.
  *
  * A cut transfer is continued rather than repeated: the archive host honours a
- * range request, so a part file whose link is still the current one is asked for
- * from its own length. What the link cannot say -- a range the server refuses --
- * is answered by starting over.
+ * range request, so a part file left by the same gallery is asked for from its
+ * own length. What the gallery cannot say -- a range the server refuses -- is
+ * answered by starting over.
  *
  * One request at a time. Two transfers would share one notification and one
  * `title`, and the first to finish would `stopSelf` the service out from under
@@ -336,26 +336,29 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         val spiderDen = SpiderDen(request.galleryDetail).apply { initDownloadDir() }
         val dir = spiderDen.downloadDir ?: throw IOException("No download directory for $gid")
         val part = dir.resolve("$gid.zip.part")
-        // The link is what says which archive this is: its key changes whenever
-        // the gallery does, so a part file whose link still matches is a prefix of
-        // this archive and can be continued. One whose link does not is an older
-        // build, and stitching the two would make a file that is neither.
-        val stamp = dir.resolve("$gid.zip.part.link")
+        // What the part file is a prefix of is decided by the gallery, not by the
+        // link: a forced rebuild of the same gallery answers with a different hash
+        // and token and the same bytes, while a gallery that changed gets a new
+        // token. So the identity is the gallery's own -- gid, token, and the
+        // resolution asked for -- and a part file left by another one is thrown
+        // away rather than stitched onto.
+        val stamp = dir.resolve("$gid.zip.part.src")
         val url = if (request.atHome) {
             ArchiveAtHome.archiveUrl(gid, request.galleryDetail.token, request.force)
         } else {
             EhEngine.downloadArchive(gid, request.galleryDetail.token, request.res, request.isHath)
                 ?: throw IOException("No archive link for $gid")
         }
-        val sameBuild = runCatching { stamp.read { readString() } == archiveIdentity(url) }.getOrDefault(false)
-        var resumeFrom = if (sameBuild) {
+        val identity = "$gid:${request.galleryDetail.token}:${request.res}"
+        val sameGallery = runCatching { stamp.read { readString() } == identity }.getOrDefault(false)
+        var resumeFrom = if (sameGallery) {
             runCatching { SystemFileSystem.metadataOrNull(part)?.size ?: 0L }.getOrDefault(0L)
         } else {
             0L
         }
         // Written before the transfer, so an attempt that dies half way leaves the
-        // link behind for the next one to match against.
-        runCatching { stamp.write { write(archiveIdentity(url).encodeToByteArray()) } }.onFailure { logcat(it) }
+        // gallery behind for the next one to match against.
+        runCatching { stamp.write { write(identity.encodeToByteArray()) } }.onFailure { logcat(it) }
         while (true) {
             val restart = ktorClient.prepareRequest(url) {
                 // A mirror is a third party: it gets the key that was stored for it
@@ -595,15 +598,6 @@ class ArchiveDownloadService : Service(), CoroutineScope {
         }
     }
 }
-
-/**
- * The part of an archive link that names the archive.
- *
- * The host is only the node that happens to serve it -- the same archive is
- * handed out by different ones -- so the path is what says which archive this
- * is, and it is the path that decides whether a part file can be continued.
- */
-private fun archiveIdentity(url: String): String = url.substringAfter("://", "").substringAfter('/', "").substringBefore('#')
 
 /**
  * Copy the body into [file], reporting how many bytes have arrived.
